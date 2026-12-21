@@ -97,13 +97,8 @@ const getColorEnv = () => ({
   CLICOLOR_FORCE: "1",
 });
 
-// Only spawn processes locally when there is no remote workspace.
-// With extensionKind: ["ui", "workspace"], the extension host almost always
-// runs on the local machine. childProcess.spawn() executes on the extension
-// host, so for any remote workspace it would run commands on the wrong machine
-// (or fail with ENOENT when the local shell doesn't match the remote OS).
-// All remote types delegate to ide.runCommand() which routes through VS Code's
-// integrated terminal and executes in the correct remote environment.
+// SSH fork. Only the workspace host can opt into remote subprocess execution.
+// Other remote environments retain their existing interactive terminal path.
 const LOCAL_ONLY = ["", "local"];
 
 export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
@@ -115,12 +110,22 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
   const ideInfo = await extras.ide.getIdeInfo();
   const toolCallId = extras.toolCallId || "";
 
-  if (LOCAL_ONLY.includes(ideInfo.remoteName)) {
-    // For streaming output
-    if (extras.onPartialOutput) {
+  let sshCwd: string | undefined;
+  if (ideInfo.remoteName === "ssh-remote") {
+    if (!waitForCompletion) {
+      throw new Error("Remote-SSH requires foreground commands. Set waitForCompletion to true.");
+    }
+    sshCwd = extras.ide.getSshTerminalCwd?.();
+    if (!sshCwd || process.platform !== "linux") {
+      throw new Error("No Linux SSH workspace host available. Command was not sent.");
+    }
+  }
+
+  if (sshCwd || LOCAL_ONLY.includes(ideInfo.remoteName)) {
+    // Collect both output channels even if no live output callback was supplied.
+    if (sshCwd || extras.onPartialOutput) {
       try {
-        const workspaceDirs = await extras.ide.getWorkspaceDirs();
-        const cwd = resolveWorkingDirectory(workspaceDirs);
+        const cwd = sshCwd ?? resolveWorkingDirectory(await extras.ide.getWorkspaceDirs());
 
         return new Promise((resolve, reject) => {
           let terminalOutput = "";
@@ -273,7 +278,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
             ]);
           }
 
-          childProc.on("close", (code) => {
+          childProc.on("close", (code, signal) => {
             // Clear timeout on normal completion
             if (timeoutId) {
               clearTimeout(timeoutId);
@@ -296,7 +301,14 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
 
             if (waitForCompletion) {
               // Normal completion, resolve now
-              if (!code || code === 0) {
+              if (sshCwd && code === null) {
+                resolve([{
+                  name: "Terminal",
+                  description: "Terminal command output",
+                  content: terminalOutput,
+                  status: `Command terminated by ${signal ?? "unknown signal"}`,
+                }]);
+              } else if (!code || code === 0) {
                 const status = "Command completed";
                 resolve([
                   {

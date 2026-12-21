@@ -830,6 +830,8 @@ export type FileStatsMap = {
 
 export interface IDE {
   getIdeInfo(): Promise<IdeInfo>;
+  /** Validated on the extension host, never supplied by a tool call. */
+  getSshTerminalCwd?(): string;
 
   getIdeSettings(): Promise<IdeSettings>;
 

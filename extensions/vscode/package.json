@@ -18,9 +18,9 @@
   "homepage": "https://continue.dev",
   "qna": "https://github.com/continuedev/continue/issues/new/choose",
   "license": "Apache-2.0",
-  "displayName": "Continue - open-source AI code agent",
+  "displayName": "Continue SSH Terminal (unofficial fork)",
   "pricing": "Free",
-  "description": "The leading open-source AI code agent",
+  "description": "Unofficial 1.2.18 fork for Linux Remote-SSH with captured terminal output and Continue tool approvals.",
   "publisher": "Continue",
   "engines": {
     "vscode": "^1.70.0",
@@ -107,6 +107,12 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Enable the experimental Quick Actions feature. Read our walkthrough to learn about configuration and how to share feedback: [continue.dev › Walkthrough: Quick Actions (experimental)](https://docs.continue.dev/customize/deep-dives/vscode-actions#quick-actions)"
+        },
+        "continue.enableSshCommandCapture": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Run foreground commands in a trusted, single-folder Linux SSH workspace. Choose Ask First or Automatic under Continue > Tools > Built-in Tools > run_terminal_command. No extra dialog."
         },
         "continue.enableTabAutocomplete": {
           "type": "boolean",

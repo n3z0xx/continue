@@ -198,6 +198,35 @@ class VsCodeIde implements IDE {
     return tags;
   }
 
+  // SSH fork. Tool approvals belong to Continue's existing terminal policy.
+  getSshTerminalCwd(): string {
+    const enabled = vscode.workspace
+      .getConfiguration("continue")
+      .get<boolean>("enableSshCommandCapture", false);
+    if (!enabled) {
+      throw new Error("Enable continue.enableSshCommandCapture in Remote Settings.");
+    }
+    if (
+      vscode.env.remoteName !== "ssh-remote" ||
+      this.context.extension.extensionKind !== vscode.ExtensionKind.Workspace ||
+      process.platform !== "linux" ||
+      !vscode.workspace.isTrusted
+    ) {
+      throw new Error("SSH capture requires a trusted Linux Remote-SSH workspace host.");
+    }
+    const folders = vscode.workspace.workspaceFolders;
+    const folder = folders?.[0]?.uri;
+    if (
+      folders?.length !== 1 ||
+      !folder ||
+      !["file", "vscode-remote"].includes(folder.scheme) ||
+      !folder.fsPath.startsWith("/")
+    ) {
+      throw new Error("Open exactly one Linux project directory in this SSH window.");
+    }
+    return folder.fsPath;
+  }
+
   getIdeInfo(): Promise<IdeInfo> {
     return Promise.resolve({
       ideType: "vscode",

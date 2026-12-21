@@ -84,6 +84,8 @@ export async function* recursiveStream(
     });
 
     for await (const chunk of generator) {
+      // SSH fork. Separate reasoning deltas are not replacement source code.
+      if (type === "edit" && chunk.role === "thinking") continue;
       yield chunk;
       const rendered = renderChatMessage(chunk);
       buffer += rendered;

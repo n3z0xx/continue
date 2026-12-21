@@ -262,6 +262,33 @@ describe("runTerminalCommandImpl", () => {
     }
   });
 
+  it("rejects SSH without a verified host or with background mode", async () => {
+    const extras = createMockExtras({ remoteName: "ssh-remote" });
+    await expect(runTerminalCommandImpl({ command: "pwd" }, extras))
+      .rejects.toThrow(/Linux SSH workspace host/);
+    extras.ide.getSshTerminalCwd = () => tempDir;
+    await expect(
+      runTerminalCommandImpl({ command: "pwd", waitForCompletion: false }, extras),
+    ).rejects.toThrow(/foreground/);
+    expect(mockRunCommand).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.platform === "linux")(
+    "captures SSH output and exit status without a streaming callback",
+    async () => {
+      const extras = createMockExtras({ remoteName: "ssh-remote" });
+      extras.ide.getSshTerminalCwd = () => tempDir;
+      const [result] = await runTerminalCommandImpl(
+        { command: "pwd; echo from-stderr >&2; exit 7" },
+        extras,
+      );
+      expect(result.content).toContain(tempDir);
+      expect(result.content).toContain("from-stderr");
+      expect(result.status).toContain("exit code 7");
+      expect(mockRunCommand).not.toHaveBeenCalled();
+    },
+  );
+
   it("should handle remote environments", async () => {
     // We'll keep mocking for remote environments as we can't test those directly
     const args = { command: "echo 'test'", waitForCompletion: true };

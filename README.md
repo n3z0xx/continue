@@ -1,3 +1,5 @@
+> **Unofficial Remote-SSH fork** based on VS Code 1.2.18. See the [installation, tool approvals and offline build guide](ssh-terminal/README.md).
+
 <div align="center"></div>
 
 <h1 align="center">Continue</h1>
