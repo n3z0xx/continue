@@ -1,3 +1,5 @@
+> **Unofficial Remote-SSH fork for VS Code 2.0.0** · [Offline installation, tool approvals and tests](ssh-terminal/README.md) · [1.2.18 fallback](https://github.com/n3z0xx/continue/tree/ssh-terminal)
+
 <h1 align="center">Continue</h1>
 
 <p align="center">Pioneering open-source coding agent</p>
