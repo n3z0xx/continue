@@ -1,6 +1,7 @@
 """Reproduce the unofficial SSH fork VSIX from the pinned original. No network access."""
 import hashlib
 import json
+import subprocess
 import sys
 import zipfile
 from textwrap import indent
@@ -25,9 +26,20 @@ def replace(text, old, new, count=1):
     return text.replace(old, new)
 
 
+def compile_ts(fragment):
+    """Erase annotations using Node 22.13+ without installing npm dependencies."""
+    code = (
+        "const fs = require('node:fs');"
+        "const {stripTypeScriptTypes} = require('node:module');"
+        "process.stdout.write(stripTypeScriptTypes(fs.readFileSync(0,'utf8'), {mode:'transform'}));"
+    )
+    return subprocess.run(
+        ["node", "--no-warnings", "-e", code],
+        input=fragment, encoding="utf-8", capture_output=True, check=True,
+    ).stdout
+
+
 def patch_js(js):
-    # Reuse the fork's small TypeScript additions. Only erase their annotations
-    # and map the two identifiers renamed in the upstream esbuild bundle.
     host = source("extensions/vscode/src/VsCodeIde.ts",
                   "  getSshTerminalCwd(): string {", "  getIdeInfo()")
     host = replace(host, "getSshTerminalCwd(): string", "getSshTerminalCwd()")
@@ -36,35 +48,47 @@ def patch_js(js):
     js = replace(js, anchor, indent(host, "    ") + "\n" + anchor)
 
     path = "core/tools/implementations/runTerminalCommand.ts"
-    guard = source(path, "  let sshCwd:", "        return new Promise")
-    guard = replace(guard, "let sshCwd: string | undefined;", "let sshCwd;")
-    signal = source(path, "              if (sshCwd && code === null)", '                const status = "Command completed"')
-    signal = replace(signal, "resolve([", "resolve6([")
-    start = js.index("    runTerminalCommandImpl = async (args2, extras) => {")
-    end = js.index('                  const status = "Command completed";', start)
-    body = js[start:end]
-    original = (
-        "      if (LOCAL_ONLY.includes(ideInfo.remoteName)) {\n"
-        "        if (extras.onPartialOutput) {\n"
-        "          try {\n"
-        "            const workspaceDirs = await extras.ide.getWorkspaceDirs();\n"
-        "            const cwd = resolveWorkingDirectory(workspaceDirs);"
-    )
-    body = replace(body, original, indent(guard, "    "))
-    body = replace(body, 'childProc.on("close", (code) => {',
-                   'childProc.on("close", (code, signal) => {')
-    body = replace(body, "                  if (!code || code === 0) {", indent(signal, "    "))
-    js = js[:start] + body + js[end:]
+    runner = source(path, "function runSshCommand(", "// SSH fork.")
+    schema = source("core/tools/index.ts", "function sshForegroundTool(", "// I'm writing")
+    # Use the same functions as the source build. Resolve esbuild's renamed import.
+    functions = compile_ts(runner + "\n" + schema)
+    functions = replace(functions, "childProcess.spawn(", "import_node_child_process3.default.spawn(")
+    entry = "function getDecodedOutput(data4) {"
+    js = replace(js, entry, functions + "\n" + entry)
+    guard = source(path, '  if (ideInfo.remoteName === "ssh-remote")', "  if (LOCAL_ONLY.includes")
+    anchor = "      if (LOCAL_ONLY.includes(ideInfo.remoteName)) {"
+    js = replace(js, anchor, indent(guard, "    ") + "\n" + anchor)
+    js = replace(js, 'function markProcessAsRunning(toolCallId, process9, onPartialOutput, currentOutput = "") {',
+                 'function markProcessAsRunning(toolCallId, process9, onPartialOutput, currentOutput = "", stopForeground) {')
+    js = replace(js, "    process: process9,\n    onPartialOutput,\n    currentOutput\n",
+                 "    process: process9,\n    onPartialOutput,\n    currentOutput,\n    stopForeground\n")
+    anchor = "  if (processInfo && !processInfo.process.killed) {"
+    js = replace(js, anchor, "  if (processInfo?.stopForeground) return processInfo.stopForeground();\n" + anchor)
+    anchor = "  processTerminalBackgroundStates.set(toolCallId, true);"
+    js = replace(js, anchor, "  if (processTerminalForegroundStates.get(toolCallId)?.stopForeground) return;\n" + anchor)
 
-    # Keep thought deltas out of the selected-code diff and its generated-text counter.
-    # Preserve the upstream output guard and every tool permission check.
+    js = replace(js, "getBaseToolDefinitions = () => [", "getBaseToolDefinitions = (remoteName) => [")
+    js = replace(js, "      runTerminalCommandTool,\n      globSearchTool,",
+                 '      remoteName === "ssh-remote" ? sshForegroundTool(runTerminalCommandTool) : runTerminalCommandTool,\n      globSearchTool,')
+    js = replace(js, "tools: getBaseToolDefinitions(),", "tools: getBaseToolDefinitions(ideInfo.remoteName),", 2)
+    anchor = '<script>window.ide = "vscode"</script>'
+    js = replace(js, anchor, anchor + '\n        <script>window.continueSshForegroundOnly = ${vscode16.env.remoteName === "ssh-remote"}</script>')
+
     start = js.index("async function* recursiveStream(llm,")
     end = js.index("function shouldInjectApplyToken(", start)
-    body = replace(js[start:end], "      yield chunk;\n      const rendered = renderChatMessage(chunk);",
-                   '      // Local edit fix for chat models emitting separate thought deltas.\n'
-                   '      if (type === "edit" && chunk.role === "thinking") continue;\n'
-                   '      yield chunk;\n      const rendered = renderChatMessage(chunk);')
+    anchor = '  const injectApplyToken = type === "apply" && shouldInjectApplyToken(llm);'
+    normalize = source("core/edit/recursiveStream.ts", '  if (type === "edit" && typeof prompt', "  const injectApplyToken")
+    body = replace(js[start:end], anchor, normalize.replace("prompt", "prompt2") + "\n" + anchor)
+    anchor = "      yield chunk;\n      const rendered = renderChatMessage(chunk);"
+    body = replace(body, anchor, '      if (type === "edit" && chunk.role === "thinking") continue;\n' + anchor)
     return js[:start] + body + js[end:]
+
+
+def patch_gui(gui):
+    anchor = 'f?"Running":r,f&&a&&b.jsx("a",{href:"#",onClick:'
+    gui = replace(gui, anchor, anchor.replace("f&&a&&", "f&&a&&!window.continueSshForegroundOnly&&"))
+    anchor = '"chat/moveTerminalProcessToBackground",async({toolCallId:e},{dispatch:t,getState:n,extra:r})=>{'
+    return replace(gui, anchor, anchor + "if(window.continueSshForegroundOnly)return;")
 
 
 def build(src, dst):
@@ -89,6 +113,7 @@ def build(src, dst):
         prefix, suffix = manifest.split(desc)
         manifest = prefix + desc + NOTICE + "</Description>" + suffix.split("</Description>", 1)[1]
         updates = {
+            "extension/gui/assets/index.js": patch_gui(z.read("extension/gui/assets/index.js").decode()).encode(),
             "extension/out/extension.js": patch_js(z.read("extension/out/extension.js").decode()).encode(),
             "extension/package.json": json.dumps(pkg, ensure_ascii=False, indent=2).encode(),
             "extension.vsixmanifest": manifest.encode()

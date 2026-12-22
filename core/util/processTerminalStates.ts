@@ -11,12 +11,14 @@ interface RunningProcessInfo {
     contextItems: any[];
   }) => void;
   currentOutput: string;
+  stopForeground?: () => void;
 }
 
 const processTerminalForegroundStates = new Map<string, RunningProcessInfo>();
 
 // Background process functions (existing)
 export function markProcessAsBackgrounded(toolCallId: string): void {
+  if (processTerminalForegroundStates.get(toolCallId)?.stopForeground) return;
   processTerminalBackgroundStates.set(toolCallId, true);
 }
 
@@ -37,11 +39,13 @@ export function markProcessAsRunning(
     contextItems: any[];
   }) => void,
   currentOutput: string = "",
+  stopForeground?: () => void,
 ): void {
   processTerminalForegroundStates.set(toolCallId, {
     process,
     onPartialOutput,
     currentOutput,
+    stopForeground,
   });
 }
 
@@ -69,6 +73,7 @@ export function removeRunningProcess(toolCallId: string): void {
 
 export async function killTerminalProcess(toolCallId: string): Promise<void> {
   const processInfo = processTerminalForegroundStates.get(toolCallId);
+  if (processInfo?.stopForeground) return processInfo.stopForeground();
   if (processInfo && !processInfo.process.killed) {
     const { process } = processInfo;
 

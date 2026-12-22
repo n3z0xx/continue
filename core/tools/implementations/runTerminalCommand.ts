@@ -1,3 +1,4 @@
+import type { ContextItem, ToolExtras } from "../..";
 import iconv from "iconv-lite";
 import childProcess from "node:child_process";
 import os from "node:os";
@@ -97,6 +98,153 @@ const getColorEnv = () => ({
   CLICOLOR_FORCE: "1",
 });
 
+// The SSH session owns its process group. Never send a group signal to the
+// extension host or to an inherited local terminal process group.
+function runSshCommand(
+  command: string,
+  cwd: string,
+  extras: ToolExtras,
+): Promise<ContextItem[]> {
+  const id = extras.toolCallId ?? "";
+  const { shell, args } = getShellCommand(command);
+  return new Promise((resolve, reject) => {
+    const child = childProcess.spawn(shell, args, {
+      cwd,
+      env: getColorEnv(),
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    // Keep the command's opening context and its most recent diagnostics.
+    const headLimit = 4096;
+    const tailLimit = 12288;
+    let head = "";
+    let tail = "";
+    let truncated = false;
+    const output = () => truncated
+      ? head + "\n[Output truncated. Showing first 4K and last 12K characters.]\n" + tail
+      : head + tail;
+    let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastUpdate = 0;
+    let dirty = false;
+    function notify() {
+      notifyTimer = undefined;
+      if (!dirty) return;
+      dirty = false;
+      lastUpdate = Date.now();
+      const content = output();
+      if (id) updateProcessOutput(id, content);
+      extras.onPartialOutput?.({
+        toolCallId: id,
+        contextItems: [{ name: "Terminal", description: "Terminal command output", content }],
+      });
+    }
+    function append(text: string) {
+      if (head.length < headLimit) {
+        let take = Math.min(headLimit - head.length, text.length);
+        if (take && /[\uD800-\uDBFF]/.test(text[take - 1])) take++;
+        head += text.slice(0, take);
+        text = text.slice(take);
+      }
+      tail += text;
+      if (tail.length > tailLimit) {
+        truncated = true;
+        tail = tail.slice(-tailLimit);
+        if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
+      }
+      dirty = true;
+      if (extras.onPartialOutput && !notifyTimer) {
+        const delay = 100 - (Date.now() - lastUpdate);
+        if (delay > 0) notifyTimer = setTimeout(notify, delay);
+        else notify();
+      }
+    }
+
+    // Each Readable has its own UTF-8 decoder, flushed by Node at EOF.
+    child.stdout.setEncoding("utf8").on("data", append);
+    child.stderr.setEncoding("utf8").on("data", append);
+
+    let stopReason: "cancelled" | "timed out" | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    let settled = false;
+    let signalError = "";
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+
+    function signalGroup(signal: NodeJS.Signals | 0): boolean {
+      const pid = child.pid;
+      if (!pid || pid <= 1) return false;
+      try {
+        return process.kill(-pid, signal);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ESRCH") signalError = code ?? "unknown error";
+        return false;
+      }
+    }
+
+    function cleanup() {
+      settled = true;
+      clearTimeout(timeout);
+      clearTimeout(killTimer);
+      clearTimeout(drainTimer);
+      clearTimeout(notifyTimer);
+      if (id) removeRunningProcess(id);
+    }
+    function finish() {
+      if (settled) return;
+      if (dirty && extras.onPartialOutput) notify();
+      cleanup();
+      let status = "Command completed";
+      if (stopReason) {
+        status = "Command failed: " + stopReason;
+        if (exitSignal) status += " (" + exitSignal + ")";
+        if (signalError) status += ". Check remote processes: " + signalError;
+      } else if (exitCode === null) {
+        status = "Command failed: terminated by " + (exitSignal ?? "unknown signal");
+      } else if (exitCode !== 0) {
+        status = "Command failed with exit code " + exitCode;
+      }
+      resolve([{ name: "Terminal", description: "Terminal command output", content: output(), status }]);
+    }
+    function stop(reason: "cancelled" | "timed out") {
+      if (settled || stopReason) return;
+      stopReason = reason;
+      clearTimeout(timeout);
+      signalGroup("SIGTERM");
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        // The shell may have exited while descendants still hold its pipes.
+        if (signalGroup(0)) signalGroup("SIGKILL");
+        if (closed) return finish();
+        // An escaped process can retain a pipe even after the group exits.
+        drainTimer = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, 1000);
+      }, 5000);
+    }
+    const timeout = setTimeout(() => stop("timed out"), DEFAULT_TOOL_TIMEOUT_MS);
+    if (id) markProcessAsRunning(id, child, extras.onPartialOutput, "", () => stop("cancelled"));
+    child.once("error", (error) => {
+      if (settled) return;
+      cleanup();
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      closed = true;
+      exitCode = code;
+      exitSignal = signal;
+      // Even if all pipes closed, a descendant may still be ignoring TERM.
+      if (killTimer && signalGroup(0)) return;
+      finish();
+    });
+  });
+}
+
 // SSH fork. Only the workspace host can opt into remote subprocess execution.
 // Other remote environments retain their existing interactive terminal path.
 const LOCAL_ONLY = ["", "local"];
@@ -110,22 +258,23 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
   const ideInfo = await extras.ide.getIdeInfo();
   const toolCallId = extras.toolCallId || "";
 
-  let sshCwd: string | undefined;
   if (ideInfo.remoteName === "ssh-remote") {
     if (!waitForCompletion) {
       throw new Error("Remote-SSH requires foreground commands. Set waitForCompletion to true.");
     }
-    sshCwd = extras.ide.getSshTerminalCwd?.();
+    const sshCwd = extras.ide.getSshTerminalCwd?.();
     if (!sshCwd || process.platform !== "linux") {
       throw new Error("No Linux SSH workspace host available. Command was not sent.");
     }
+    return runSshCommand(command, sshCwd, extras);
   }
 
-  if (sshCwd || LOCAL_ONLY.includes(ideInfo.remoteName)) {
-    // Collect both output channels even if no live output callback was supplied.
-    if (sshCwd || extras.onPartialOutput) {
+  if (LOCAL_ONLY.includes(ideInfo.remoteName)) {
+    // For streaming output
+    if (extras.onPartialOutput) {
       try {
-        const cwd = sshCwd ?? resolveWorkingDirectory(await extras.ide.getWorkspaceDirs());
+        const workspaceDirs = await extras.ide.getWorkspaceDirs();
+        const cwd = resolveWorkingDirectory(workspaceDirs);
 
         return new Promise((resolve, reject) => {
           let terminalOutput = "";
@@ -278,7 +427,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
             ]);
           }
 
-          childProc.on("close", (code, signal) => {
+          childProc.on("close", (code) => {
             // Clear timeout on normal completion
             if (timeoutId) {
               clearTimeout(timeoutId);
@@ -301,14 +450,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
 
             if (waitForCompletion) {
               // Normal completion, resolve now
-              if (sshCwd && code === null) {
-                resolve([{
-                  name: "Terminal",
-                  description: "Terminal command output",
-                  content: terminalOutput,
-                  status: `Command failed: terminated by ${signal ?? "unknown signal"}`,
-                }]);
-              } else if (!code || code === 0) {
+              if (!code || code === 0) {
                 const status = "Command completed";
                 resolve([
                   {

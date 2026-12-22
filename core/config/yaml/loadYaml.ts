@@ -166,7 +166,7 @@ export async function configYamlToContinueConfig(options: {
 
   const continueConfig: ContinueConfig = {
     slashCommands: [],
-    tools: getBaseToolDefinitions(),
+    tools: getBaseToolDefinitions(ideInfo.remoteName),
     mcpServerStatuses: [],
     contextProviders: [],
     modelsByRole: {

@@ -36,6 +36,12 @@ export async function* recursiveStream(
   let buffer = currentBuffer;
   // let whiteSpaceAtEndOfBuffer = buffer.match(/\s*$/)?.[0] ?? ""; // attempts at fixing whitespace bug with recursive boundaries
 
+  // Chat-only models can send separate reasoning before the first code
+  // token. Keep the roles intact even when no rule supplied a system message.
+  if (type === "edit" && typeof prompt === "string" && llm.supportsCompletions?.() === false) {
+    prompt = [{ role: "user", content: prompt }];
+  }
+
   const injectApplyToken = type === "apply" && shouldInjectApplyToken(llm);
   if (typeof prompt === "string") {
     const finalPrompt = injectApplyToken ? prompt + APPLY_UNIQUE_TOKEN : prompt;
