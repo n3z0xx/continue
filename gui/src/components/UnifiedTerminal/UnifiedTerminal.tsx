@@ -517,7 +517,7 @@ export function UnifiedTerminalCommand({
           >
             <StatusIcon status={statusType} />
             {isRunning ? "Running" : statusMessage}
-            {isRunning && toolCallId && (
+            {isRunning && toolCallId && !window.continueSshForegroundOnly && (
               <a
                 href="#"
                 onClick={(e) => {

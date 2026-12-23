@@ -9,6 +9,12 @@ import { ThunkApiType } from "../store";
 import { findToolCallById } from "../util";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
 
+declare global {
+  interface Window {
+    continueSshForegroundOnly?: boolean;
+  }
+}
+
 /**
  * This thunk is used to move a terminal command to the background
  * when the user clicks the "Move to background" link in the UI
@@ -24,6 +30,7 @@ export const moveTerminalProcessToBackground = createAsyncThunk<
 >(
   "chat/moveTerminalProcessToBackground",
   async ({ toolCallId }, { dispatch, getState, extra }) => {
+    if (window.continueSshForegroundOnly) return;
     // Find the current tool call using utility function
     const state = getState();
     const toolCall = findToolCallById(state.session.history, toolCallId);

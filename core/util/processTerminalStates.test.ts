@@ -50,6 +50,21 @@ describe("processTerminalStates", () => {
     jest.clearAllTimers();
   });
 
+  test("SSH cancellation keeps the foreground registration until close", async () => {
+    const id = "ssh-cancel";
+    const child = createMockProcess();
+    const stop = jest.fn();
+    markProcessAsRunning(id, child, undefined, "", stop);
+    markProcessAsBackgrounded(id);
+    expect(isProcessBackgrounded(id)).toBe(false);
+    await killTerminalProcess(id);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(getRunningProcess(id)).toBe(child);
+    removeRunningProcess(id);
+    expect(isProcessRunning(id)).toBe(false);
+  });
+
   test("should mark a process as backgrounded", () => {
     const toolCallId = "test-123";
     markProcessAsBackgrounded(toolCallId);

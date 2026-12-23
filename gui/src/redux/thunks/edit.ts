@@ -39,34 +39,51 @@ export const streamEditThunk = createAsyncThunk<
     await dispatch(
       streamThunkWrapper(async () => {
         dispatch(setActive());
+        let sent = false;
+        let cancelled = false;
+        const reject = (event: KeyboardEvent) => {
+          if (event.key !== "Backspace" || !event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          cancelled = true;
+          if (sent) extra.ideMessenger.post("rejectDiff", { filepath: codeToEdit[0].filepath });
+        };
+        window.addEventListener("keydown", reject, true);
+        try {
+          const { selectedContextItems, content } = await resolveEditorContent({
+            editorState,
+            modifiers: {
+              noContext: true,
+              useCodebase: false,
+            },
+            ideMessenger: extra.ideMessenger,
+            defaultContextProviders: [],
+            availableSlashCommands: [],
+            dispatch,
+            getState,
+          });
 
-        const { selectedContextItems, content } = await resolveEditorContent({
-          editorState,
-          modifiers: {
-            noContext: true,
-            useCodebase: false,
-          },
-          ideMessenger: extra.ideMessenger,
-          defaultContextProviders: [],
-          availableSlashCommands: [],
-          dispatch,
-          getState,
-        });
+          const prompt = [
+            ...selectedContextItems.map((item) => item.content),
+            stripImages(content),
+          ].join("\n\n");
 
-        const prompt = [
-          ...selectedContextItems.map((item) => item.content),
-          stripImages(content),
-        ].join("\n\n");
+          if (cancelled) {
+            void dispatch(exitEdit({}));
+            return;
+          }
+          sent = true;
+          const response = await extra.ideMessenger.request("edit/sendPrompt", {
+            prompt,
+            range: codeToEdit[0] as RangeInFileWithContents,
+          });
 
-        const response = await extra.ideMessenger.request("edit/sendPrompt", {
-          prompt,
-          range: codeToEdit[0] as RangeInFileWithContents,
-        });
-
-        dispatch(setInactive());
-
-        if (response.status === "error") {
-          throw new Error(response.error);
+          if (response.status === "error") {
+            throw new Error(response.error);
+          }
+        } finally {
+          window.removeEventListener("keydown", reject, true);
+          dispatch(setInactive());
         }
       }),
     );

@@ -161,6 +161,7 @@ export class ContinueGUIWebviewViewProvider
         <script>window.vscMachineId = "${getUniqueId()}"</script>
         <script>window.vscMediaUrl = "${vscMediaUrl}"</script>
         <script>window.ide = "vscode"</script>
+        <script>window.continueSshForegroundOnly = ${vscode.env.remoteName === "ssh-remote"}</script>
         <script>window.fullColorTheme = ${JSON.stringify(currentTheme)}</script>
         <script>window.colorThemeName = "dark-plus"</script>
         <script>window.workspacePaths = ${JSON.stringify(

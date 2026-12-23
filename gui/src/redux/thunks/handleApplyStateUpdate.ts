@@ -63,6 +63,15 @@ export const handleApplyStateUpdate = createAsyncThunk<
 
         if (applyState.status === "closed") {
           if (toolCallState) {
+            if (applyState.applyError && toolCallState.status !== "canceled") {
+              const toolCallId = applyState.toolCallId;
+              dispatch(errorToolCall({ toolCallId }));
+              dispatch(updateToolCallOutput({ toolCallId, contextItems: [
+                { name: "Apply failed", description: "", content: applyState.applyError },
+              ] }));
+              void dispatch(streamResponseAfterToolCall({ toolCallId }));
+              return;
+            }
             const accepted = toolCallState.status !== "canceled";
 
             logToolUsage(toolCallState, accepted, true, extra.ideMessenger);

@@ -204,47 +204,48 @@ export class VsCodeMessenger {
       const prompt = msg.data.prompt;
       const { start, end } = msg.data.range.range;
       const verticalDiffManager = await verticalDiffManagerPromise;
+      return verticalDiffManager.submitInline(msg.data.range.filepath, async (cancelled) => {
+        const configHandler = await configHandlerPromise;
+        const { config } = await configHandler.loadConfig();
+        if (cancelled()) return undefined;
+        if (!config) {
+          throw new Error("Edit: Failed to load config");
+        }
 
-      const configHandler = await configHandlerPromise;
-      const { config } = await configHandler.loadConfig();
+        const model =
+          config?.selectedModelByRole.edit ?? config?.selectedModelByRole.chat;
 
-      if (!config) {
-        throw new Error("Edit: Failed to load config");
-      }
+        if (!model) {
+          throw new Error("No Edit or Chat model selected");
+        }
 
-      const model =
-        config?.selectedModelByRole.edit ?? config?.selectedModelByRole.chat;
+        const fileAfterEdit = await verticalDiffManager.streamEdit({
+          input: stripImages(prompt),
+          llm: model,
+          streamId: EDIT_MODE_STREAM_ID,
+          range: new vscode.Range(
+            new vscode.Position(start.line, start.character),
+            new vscode.Position(end.line, end.character),
+          ),
+          rulesToInclude: config.rules,
+          isApply: false,
+        });
 
-      if (!model) {
-        throw new Error("No Edit or Chat model selected");
-      }
+        // Log dev data
+        await DataLogger.getInstance().logDevData({
+          name: "editInteraction",
+          data: {
+            prompt: stripImages(prompt),
+            completion: fileAfterEdit ?? "",
+            modelProvider: model.underlyingProviderName,
+            modelName: model.title ?? "",
+            modelTitle: model.title ?? "",
+            filepath: msg.data.range.filepath,
+          },
+        });
 
-      const fileAfterEdit = await verticalDiffManager.streamEdit({
-        input: stripImages(prompt),
-        llm: model,
-        streamId: EDIT_MODE_STREAM_ID,
-        range: new vscode.Range(
-          new vscode.Position(start.line, start.character),
-          new vscode.Position(end.line, end.character),
-        ),
-        rulesToInclude: config.rules,
-        isApply: false,
+        return fileAfterEdit;
       });
-
-      // Log dev data
-      await DataLogger.getInstance().logDevData({
-        name: "editInteraction",
-        data: {
-          prompt: stripImages(prompt),
-          completion: fileAfterEdit ?? "",
-          modelProvider: model.underlyingProviderName,
-          modelName: model.title ?? "",
-          modelTitle: model.title ?? "",
-          filepath: msg.data.range.filepath,
-        },
-      });
-
-      return fileAfterEdit;
     });
 
     this.onWebview("edit/clearDecorations", async (msg) => {

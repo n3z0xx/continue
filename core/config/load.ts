@@ -473,7 +473,7 @@ async function intermediateToFinalConfig({
   const continueConfig: ContinueConfig = {
     ...config,
     contextProviders,
-    tools: getBaseToolDefinitions(),
+    tools: getBaseToolDefinitions(ideInfo.remoteName),
     mcpServerStatuses: [],
     slashCommands: [],
     modelsByRole: {

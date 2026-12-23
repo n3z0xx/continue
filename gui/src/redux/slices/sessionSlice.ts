@@ -812,6 +812,7 @@ export const sessionSlice = createSlice({
       if (!applyState) {
         state.codeBlockApplyStates.states.push(payload);
       } else {
+        applyState.applyError = payload.applyError;
         applyState.status = payload.status ?? applyState.status;
         applyState.numDiffs = payload.numDiffs ?? applyState.numDiffs;
         applyState.filepath = payload.filepath ?? applyState.filepath;

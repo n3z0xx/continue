@@ -5,18 +5,20 @@ const processTerminalBackgroundStates = new Map<string, boolean>();
 
 // Track which foreground processes are currently running
 interface RunningProcessInfo {
-  process: ChildProcess;
+  process?: ChildProcess;
   onPartialOutput?: (params: {
     toolCallId: string;
     contextItems: any[];
   }) => void;
   currentOutput: string;
+  stopForeground?: () => void;
 }
 
 const processTerminalForegroundStates = new Map<string, RunningProcessInfo>();
 
 // Background process functions (existing)
 export function markProcessAsBackgrounded(toolCallId: string): void {
+  if (processTerminalForegroundStates.get(toolCallId)?.stopForeground) return;
   processTerminalBackgroundStates.set(toolCallId, true);
 }
 
@@ -31,17 +33,19 @@ export function removeBackgroundedProcess(toolCallId: string): void {
 // Foreground process functions (new)
 export function markProcessAsRunning(
   toolCallId: string,
-  process: ChildProcess,
+  process: ChildProcess | undefined,
   onPartialOutput?: (params: {
     toolCallId: string;
     contextItems: any[];
   }) => void,
   currentOutput: string = "",
+  stopForeground?: () => void,
 ): void {
   processTerminalForegroundStates.set(toolCallId, {
     process,
     onPartialOutput,
     currentOutput,
+    stopForeground,
   });
 }
 
@@ -69,7 +73,8 @@ export function removeRunningProcess(toolCallId: string): void {
 
 export async function killTerminalProcess(toolCallId: string): Promise<void> {
   const processInfo = processTerminalForegroundStates.get(toolCallId);
-  if (processInfo && !processInfo.process.killed) {
+  if (processInfo?.stopForeground) return processInfo.stopForeground();
+  if (processInfo?.process && !processInfo.process.killed) {
     const { process } = processInfo;
 
     process.kill("SIGTERM");
