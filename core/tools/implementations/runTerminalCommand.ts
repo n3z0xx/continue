@@ -41,6 +41,7 @@ import { fileURLToPath } from "node:url";
 import { ToolImpl } from ".";
 import {
   isProcessBackgrounded,
+  isProcessRunning,
   markProcessAsRunning,
   removeBackgroundedProcess,
   removeRunningProcess,
@@ -195,6 +196,7 @@ function runSshCommand(
     }
     function finish() {
       if (settled) return;
+      clearTimeout(notifyTimer);
       if (dirty && extras.onPartialOutput) notify();
       cleanup();
       let status = "Command completed";
@@ -255,8 +257,27 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
   const waitForCompletion =
     getBooleanArg(args, "waitForCompletion", false) ?? true;
 
-  const ideInfo = await extras.ide.getIdeInfo();
   const toolCallId = extras.toolCallId || "";
+  // Reserve ownership before the asynchronous host lookup. Stop can arrive
+  // before spawn. Never let a second call overwrite the first owner's entry.
+  let cancelledBeforeSpawn = false;
+  if (toolCallId && waitForCompletion) {
+    if (isProcessRunning(toolCallId)) {
+      throw new Error("Duplicate active terminal tool call ID");
+    }
+    markProcessAsRunning(toolCallId, undefined, undefined, "", () => {
+      cancelledBeforeSpawn = true;
+    });
+  }
+  let ideInfo;
+  try {
+    ideInfo = await extras.ide.getIdeInfo();
+  } finally {
+    if (toolCallId && waitForCompletion) removeRunningProcess(toolCallId);
+  }
+  if (cancelledBeforeSpawn) {
+    return [{ name: "Terminal", description: "Terminal command output", content: "", status: "Command cancelled before launch" }];
+  }
 
   if (ideInfo.remoteName === "ssh-remote") {
     if (!waitForCompletion) {

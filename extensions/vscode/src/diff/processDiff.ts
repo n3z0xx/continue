@@ -38,11 +38,7 @@ export async function processDiff(
   }
 
   // Clear vertical diffs depending on action
-  verticalDiffManager.clearForfileUri(newOrCurrentUri, action === "accept");
-  if (action === "reject") {
-    // this is so that IDE reject diff command can also cancel apply
-    core.invoke("cancelApply", undefined);
-  }
+  await verticalDiffManager.clearForfileUri(newOrCurrentUri, action === "accept");
 
   if (streamId) {
     // Capture file content before save to detect autoformatting
@@ -56,7 +52,7 @@ export async function processDiff(
     );
 
     // Save the file
-    await ide.saveFile(newOrCurrentUri);
+    if (action === "accept") await ide.saveFile(newOrCurrentUri);
 
     // Capture file content after save to detect autoformatting
     const postSaveContent = await ide.readFile(newOrCurrentUri);
@@ -93,7 +89,7 @@ export async function processDiff(
       autoFormattingDiff, // Include autoformatting diff
     });
   } else {
-    // Save the file even if no streamId
-    await ide.saveFile(newOrCurrentUri);
+    // Reject must leave unrelated unsaved changes in memory.
+    if (action === "accept") await ide.saveFile(newOrCurrentUri);
   }
 }

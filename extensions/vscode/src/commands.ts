@@ -171,7 +171,7 @@ const getCommandsMap: (
 
   return {
     "continue.acceptDiff": async (newFileUri?: string, streamId?: string) => {
-      void processDiff(
+      await processDiff(
         "accept",
         sidebar,
         ide,
@@ -183,7 +183,7 @@ const getCommandsMap: (
     },
 
     "continue.rejectDiff": async (newFileUri?: string, streamId?: string) => {
-      void processDiff(
+      await processDiff(
         "reject",
         sidebar,
         ide,

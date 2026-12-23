@@ -31,12 +31,42 @@ def compile_ts(fragment):
     code = (
         "const fs = require('node:fs');"
         "const {stripTypeScriptTypes} = require('node:module');"
-        "process.stdout.write(stripTypeScriptTypes(fs.readFileSync(0,'utf8'), {mode:'transform'}));"
+        "process.stdout.write(stripTypeScriptTypes(fs.readFileSync(0,'utf8'), {mode:'strip'}));"
     )
-    return subprocess.run(
+    result = subprocess.run(
         ["node", "--no-warnings", "-e", code],
-        input=fragment, encoding="utf-8", capture_output=True, check=True,
-    ).stdout
+        input=fragment, encoding="utf-8", capture_output=True,
+    )
+    if result.returncode:
+        sys.exit("Node TypeScript stripping failed. Try Node.js 24 LTS.\n" + result.stderr)
+    return "\n".join(line.rstrip() for line in result.stdout.splitlines())
+
+
+def patch_previews(js):
+    # Reuse the TypeScript methods directly. Keep esbuild's constructors
+    # (parameter properties require transform mode) and resolve renamed imports.
+    for name, first, anchor, vs, uri in [
+        ("handler", "  private async ensureCurrentFileIsFocused()", "      async ensureCurrentFileIsFocused()", "vscode18", "URI10"),
+        ("manager", "  createVerticalDiffHandler(", "      createVerticalDiffHandler(fileUri,", "vscode19", "URI11"),
+    ]:
+        path = ROOT / f"extensions/vscode/src/diff/vertical/{name}.ts"
+        ts = path.read_text(encoding="utf8")
+        cls = compile_ts("class Preview {\n" + ts[ts.index(first):])
+        methods = cls.split("\n", 1)[1].rstrip()[:-1].rstrip()
+        methods = methods.replace("vscode.", vs + ".").replace("URI.", uri + ".")
+        start = js.index(anchor)
+        end = js.index("\n    };\n  }\n});", start)
+        js = js[:start] + indent(methods, "    ") + js[end:]
+    for unused in ("            this.queueDiffLine(void 0);", "      insertedInCurrentBlock = 0;",
+                   "      newLinesAdded = 0;", "      deletionBuffer = [];", "      _diffLinesQueue = [];", "      _queueLock = false;"):
+        js = replace(js, unused + "\n", "")
+    anchor = "        this.currentLineIndex = startLine;"
+    js = replace(js, anchor, "        this.originalDocument = editor.document;\n        this.originalVersion = editor.document.version;\n" + anchor)
+    js = replace(js, "          void processDiff(", "          await processDiff(", 2)
+    start = js.index("async function processDiff(action,")
+    end = js.index("var init_processDiff", start)
+    ts = (ROOT / "extensions/vscode/src/diff/processDiff.ts").read_text(encoding="utf8")
+    return js[:start] + compile_ts(ts[ts.index("export async function processDiff") + 7:]) + "\n" + js[end:]
 
 
 def patch_js(js):
@@ -52,18 +82,20 @@ def patch_js(js):
     schema = source("core/tools/index.ts", "function sshForegroundTool(", "// I'm writing")
     # Use the same functions as the source build. Resolve esbuild's renamed import.
     functions = compile_ts(runner + "\n" + schema)
+    functions = "function runSshCommand(command, cwd, extras) {" + functions.split("{", 1)[1]
     functions = replace(functions, "childProcess.spawn(", "import_node_child_process3.default.spawn(")
     entry = "function getDecodedOutput(data4) {"
     js = replace(js, entry, functions + "\n" + entry)
-    guard = source(path, '  if (ideInfo.remoteName === "ssh-remote")', "  if (LOCAL_ONLY.includes")
-    anchor = "      if (LOCAL_ONLY.includes(ideInfo.remoteName)) {"
-    js = replace(js, anchor, indent(guard, "    ") + "\n" + anchor)
+    guard = source(path, '  const toolCallId = extras.toolCallId || "";', "  if (LOCAL_ONLY.includes")
+    guard = guard.replace("isProcessRunning(toolCallId)", "processTerminalForegroundStates.has(toolCallId)")
+    anchor = '      const ideInfo = await extras.ide.getIdeInfo();\n      const toolCallId = extras.toolCallId || "";\n      if (LOCAL_ONLY.includes(ideInfo.remoteName)) {'
+    js = replace(js, anchor, indent(guard, "    ") + "\n      if (LOCAL_ONLY.includes(ideInfo.remoteName)) {")
     js = replace(js, 'function markProcessAsRunning(toolCallId, process9, onPartialOutput, currentOutput = "") {',
                  'function markProcessAsRunning(toolCallId, process9, onPartialOutput, currentOutput = "", stopForeground) {')
     js = replace(js, "    process: process9,\n    onPartialOutput,\n    currentOutput\n",
                  "    process: process9,\n    onPartialOutput,\n    currentOutput,\n    stopForeground\n")
     anchor = "  if (processInfo && !processInfo.process.killed) {"
-    js = replace(js, anchor, "  if (processInfo?.stopForeground) return processInfo.stopForeground();\n" + anchor)
+    js = replace(js, anchor, "  if (processInfo?.stopForeground) return processInfo.stopForeground();\n  if (processInfo?.process && !processInfo.process.killed) {")
     anchor = "  processTerminalBackgroundStates.set(toolCallId, true);"
     js = replace(js, anchor, "  if (processTerminalForegroundStates.get(toolCallId)?.stopForeground) return;\n" + anchor)
 
@@ -77,11 +109,11 @@ def patch_js(js):
     start = js.index("async function* recursiveStream(llm,")
     end = js.index("function shouldInjectApplyToken(", start)
     anchor = '  const injectApplyToken = type === "apply" && shouldInjectApplyToken(llm);'
-    normalize = source("core/edit/recursiveStream.ts", '  if (type === "edit" && typeof prompt', "  const injectApplyToken")
+    normalize = source("core/edit/recursiveStream.ts", '  if (typeof prompt === "string" && llm.supportsCompletions', "  const injectApplyToken")
     body = replace(js[start:end], anchor, normalize.replace("prompt", "prompt2") + "\n" + anchor)
     anchor = "      yield chunk;\n      const rendered = renderChatMessage(chunk);"
-    body = replace(body, anchor, '      if (type === "edit" && chunk.role === "thinking") continue;\n' + anchor)
-    return js[:start] + body + js[end:]
+    body = replace(body, anchor, '      if (chunk.role === "thinking") continue;\n' + anchor)
+    return patch_previews(js[:start] + body + js[end:])
 
 
 def patch_gui(gui):
@@ -94,6 +126,7 @@ def patch_gui(gui):
 def build(src, dst):
     if hashlib.sha256(src.read_bytes()).hexdigest() != PIN:
         raise ValueError("Expected the original Continue 2.0.0 Linux x64 VSIX. Hash mismatch.")
+    compile_ts("const probe: number = 1;")
     with zipfile.ZipFile(src) as z:
         pkg = json.loads(z.read("extension/package.json"))
         old = pkg["displayName"]

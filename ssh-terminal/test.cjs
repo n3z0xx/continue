@@ -184,18 +184,18 @@ async function test() {
     return output;
   }
   const ruled = [{ role: "system", content: "a rule" }, { role: "user", content: "edit" }];
-  for (const prompt of ["edit", ruled]) {
+  for (const mode of ["edit", "apply"]) for (const prompt of ["edit", ruled]) {
     model.completionOptions.maxTokens = 20;
-    assert.equal(await collect(prompt), "value = 2\n");
+    assert.equal(await collect(prompt, mode), "value = 2\n");
     model.completionOptions.maxTokens = 8;
-    await assert.rejects(collect(prompt), /Token limit reached/);
+    await assert.rejects(collect(prompt, mode), /Token limit reached/);
   }
-  assert.equal(requests, 4);
+  assert.equal(requests, 8);
   model.completionOptions.maxTokens = 32;
-  assert.equal(await collect("edit", "apply"), "plain completion");
   model._llmOptions.useLegacyCompletionsEndpoint = true;
+  assert.equal(await collect("edit", "apply"), "plain completion");
   assert.equal(await collect("edit"), "plain completion");
-  console.log("Passed OpenAI edit deltas, both prompt forms, output limits and legacy routing");
+  console.log("Passed OpenAI edit and Apply deltas, both prompt forms, output limits and legacy routing");
 
   const tool = { function: { parameters: { properties: {
     waitForCompletion: { type: "boolean" }, command: { type: "string" },
@@ -226,7 +226,17 @@ async function test() {
     assert(child);
     return { result };
   }
+  child = null;
+  const early = dispatch();
+  const duplicate = dispatch();
+  await scope.killTerminalProcess(extras.toolCallId);
+  await assert.rejects(duplicate, /Duplicate active/);
+  assert.match((await early)[0].status, /cancelled before launch/);
+  assert.equal(child, null);
   const unicode = await begin();
+  await assert.rejects(dispatch(), /Duplicate active/);
+  assert.equal(scope.processTerminalForegroundStates.get(extras.toolCallId).process, child);
+  console.log("Passed Stop before host lookup and overlapping tool IDs");
   const a = Buffer.from("€Ж🙂"), b = Buffer.from("字Я");
   for (let i = 0; i < a.length; i++) {
     child.stdout.write(a.subarray(i, i + 1));
@@ -292,6 +302,15 @@ async function test() {
     assert.equal(running.size, 0);
     assert.equal(timers.size, 0);
   }
+  extras.onPartialOutput = () => {};
+  const flush = await begin();
+  child.stdout.write("first");
+  child.stdout.write("second");
+  assert(timers.size >= 2);
+  child.emit("close", 0);
+  assert.equal((await flush.result)[0].content, "firstsecond");
+  assert.equal(timers.size, 0);
+  delete extras.onPartialOutput;
   const failed = await begin();
   child.emit("error", new Error("spawn failed"));
   await assert.rejects(failed.result, /spawn failed/);
@@ -299,6 +318,8 @@ async function test() {
   Object.assign(scope, { setTimeout, clearTimeout });
   console.log("Passed group cancellation, repeated Stop, timeout, descendants and tracking");
 
+  const watchdog = setTimeout(() => assert.fail("Preview tests timed out"), 5000);
+  try { await testPreviews(); } finally { clearTimeout(watchdog); }
   if (process.argv[3]) {
     // Bridge the simulated VS Code workspace to a real local Bash process.
     const real = require("node:child_process");
@@ -363,3 +384,129 @@ async function test() {
   }
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });
+
+// Exercise the shipped manager, handler and Reject command with an asynchronous
+// editor. Only the model stream, line diff, decoration store and host are doubles.
+async function testPreviews() {
+  const uri = "file:///test.py";
+  const old = { type: "old", line: "value = 1" };
+  const next = { type: "new", line: "value = 2" };
+  const original = old.line + "\nother = unsaved\n";
+  class Range {
+    constructor(a, b, c, d) {
+      this.start = typeof a === "number" ? {line: a, character: b} : a;
+      this.end = typeof a === "number" ? {line: c, character: d} : b;
+    }
+  }
+  class Decorations {
+    ranges = [];
+    addLine(line, text) {
+      const range = new Range(line, 0, line, 0);
+      this.ranges.push(text === undefined ? range : { range, line: text });
+    }
+    clear() { this.ranges = []; }
+  }
+  const disposable = () => ({dispose() {}});
+  const host = {
+    commands: { executeCommand() {} }, workspace: { onDidChangeTextDocument: disposable },
+    window: { onDidChangeActiveTextEditor: disposable, showInformationMessage() {} },
+    TextEditorRevealType: {}, Range, Selection: Range, Position: class {},
+  };
+  const equal = {equal: (a, b) => a === b};
+  const ctx = {
+    Error, vscode18: host, vscode19: host, URI10: equal, URI11: equal,
+    RemovedLineDecorationManager: Decorations, AddedLineDecorationManager: Decorations,
+    belowIndexDecorationType: {}, indexDecorationType: {}, console,
+    getMarkdownLanguageTagForFile: () => "python", isFastApplyModel: () => true,
+    pruneLinesFromTop: () => "", pruneLinesFromBottom: () => "",
+    myersDiff: () => [old, next], handleLLMError: async () => false,
+    DataLogger: {getInstance() {}}, editOutcomeTracker: {recordEditOutcome() {}},
+  };
+  vm.runInNewContext([
+    section("function getFirstChangedLine(diff,", "var init_util17"),
+    section("VerticalDiffHandler = class {", "\n  }\n});", js.indexOf("// src/diff/vertical/handler.ts")),
+    section("VerticalDiffManager = class {", "\n  }\n});", js.indexOf("// src/diff/vertical/manager.ts")),
+    section("async function processDiff(", "var init_processDiff"),
+  ].join("\n"), ctx);
+  for (const stage of ["before", "mid", "writing", "done", "stale", "error", "unchanged", "accept"]) {
+    const gate = deferred();
+    function deferred() {
+      let resolve;
+      const promise = new Promise(r => { resolve = r; });
+      return {promise, resolve};
+    }
+    const waiting = deferred();
+    const messages = [];
+    host.window.showInformationMessage = text => messages.push(text);
+    ctx.myersDiff = () => stage === "unchanged" ? [{ ...old, type: "same" }] : [old, next];
+    let text = original, writes = 0, saves = 0;
+    const controller = new AbortController();
+    ctx.ApplyAbortManager = {getInstance: () => ({get: () => controller, abort: () => controller.abort()})};
+    const document = { uri, version: 5, get lineCount() {return text.split("\n").length;},
+      getText(range) { return range?.end?.line === 0 ? text.split("\n")[0] : text; } };
+    host.window.activeTextEditor = {
+      document, selection: new Range(0, 0, 0, 9), revealRange() {}, setDecorations() {},
+      async edit(callback) {
+        writes++;
+        let replacement;
+        callback({
+          replace(range, value) { replacement = value + (range.end.line === 0 ? text.slice(text.indexOf("\n")) : ""); },
+          delete() { replacement = text.slice(text.indexOf("\n") + 1); },
+        });
+        if (stage === "writing" && writes === 1) { waiting.resolve(); await gate.promise; }
+        text = replacement;
+        document.version++;
+        return true;
+      },
+    };
+    const states = [];
+    const protocol = {request(name, data) { if (data) states.push(data.status); }};
+    const ide = {openFile() {}, readFile: () => text, saveFile() { saves++; }};
+    const manager = new ctx.VerticalDiffManager(protocol, {clear() {}}, ide);
+    manager.trackEditInteraction = async () => {};
+    ctx.streamDiffLines = async function* () {
+      if (stage === "before") { waiting.resolve(); await gate.promise; }
+      yield old;
+      if (stage === "error") throw Error("model failed");
+      yield next;
+      if (stage === "mid" || stage === "stale") { waiting.resolve(); await gate.promise; }
+    };
+    const run = manager.streamEdit({input: "test", llm: {model: "test", contextLength: 8192},
+      streamId: "test", isApply: stage === "mid" || stage === "done"});
+    const resolve = (action) => ctx.processDiff(action, {webviewProtocol: protocol}, ide, {}, manager, uri);
+    if (stage === "error") {
+      await assert.rejects(run, /model failed/);
+    } else if (stage === "unchanged") {
+      await run;
+      assert.equal(writes, 0);
+      assert.match(messages[0], /no changes/);
+    } else if (stage === "done" || stage === "accept") {
+      await run;
+      assert.equal(writes, 1);
+      assert(states.includes("done"));
+      await resolve(stage === "done" ? "reject" : "accept");
+    } else {
+      await Promise.race([waiting.promise, run]);
+      assert.equal(text, original);
+      if (stage === "stale") {
+        text += "manual change";
+        document.version++;
+        gate.resolve();
+        await assert.rejects(run, /Document changed/);
+      } else {
+        const closing = resolve("reject");
+        await new Promise(r => setImmediate(r));
+        assert(controller.signal.aborted);
+        gate.resolve();
+        await Promise.all([closing, run]);
+        assert(!states.includes("done"));
+      }
+    }
+    assert.equal(saves, stage === "accept" ? 1 : 0, stage);
+    assert.equal(text, stage === "stale" ? original + "manual change" :
+      stage === "accept" ? original.replace("1", "2") : original, stage);
+    assert.equal(manager.getHandlerForFile(uri), undefined);
+    if (["before", "mid", "error", "stale"].includes(stage)) assert.equal(writes, 0);
+  }
+  console.log("Passed Reject before/mid/write/done, unsaved text, stale version, unchanged output, error and Accept");
+}

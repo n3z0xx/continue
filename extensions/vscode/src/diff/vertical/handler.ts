@@ -25,17 +25,18 @@ export interface VerticalDiffHandlerOptions {
 }
 
 export class VerticalDiffHandler implements vscode.Disposable {
-  public insertedInCurrentBlock = 0;
   public streamId?: string;
   disposables: vscode.Disposable[] = [];
   private currentLineIndex: number;
   private cancelled = false;
-  private newLinesAdded = 0;
-  private deletionBuffer: string[] = [];
+  private closing?: Promise<void>;
+  private previewWrite?: Promise<boolean>;
+  private originalDocument: vscode.TextDocument;
+  private originalVersion: number;
+  private rollback?: { version: number; text: string };
+  public stopProducer?: () => void;
   private removedLineDecorations: RemovedLineDecorationManager;
   private addedLineDecorations: AddedLineDecorationManager;
-  private _diffLinesQueue: DiffLine[] = [];
-  private _queueLock = false;
 
   constructor(
     private startLine: number,
@@ -48,10 +49,12 @@ export class VerticalDiffHandler implements vscode.Disposable {
     private readonly clearForFileUri: (
       fileUri: string | undefined,
       accept: boolean,
-    ) => void,
+    ) => Promise<void>,
     private readonly refreshCodeLens: () => void,
     public options: VerticalDiffHandlerOptions,
   ) {
+    this.originalDocument = editor.document;
+    this.originalVersion = editor.document.version;
     this.currentLineIndex = startLine;
     this.streamId = options.streamId;
 
@@ -69,9 +72,6 @@ export class VerticalDiffHandler implements vscode.Disposable {
         this.addedLineDecorations.applyToNewEditor(editor);
         this.updateIndexLineDecorations();
         this.refreshCodeLens();
-
-        // Handle any lines received while editor was closed
-        this.queueDiffLine(undefined);
       }
     });
     this.disposables.push(disposable);
@@ -124,18 +124,37 @@ export class VerticalDiffHandler implements vscode.Disposable {
     return this.editor.document.uri.toString();
   }
 
-  async clear(accept: boolean) {
+  clear(accept: boolean) {
+    if (this.closing) return this.closing;
+    this.cancelled = true;
+    this.stopProducer?.();
+    this.closing = this.finishClear(accept);
+    return this.closing;
+  }
+
+  private async finishClear(accept: boolean) {
+    // A submitted editor edit cannot be cancelled. Let it finish before rollback.
+    if (this.previewWrite) await this.previewWrite.catch(() => false);
     vscode.commands.executeCommand(
       "setContext",
       "continue.streamingDiff",
       false,
     );
 
+    if (this.rollback) await this.ensureCurrentFileIsFocused();
     const removedRanges = this.removedLineDecorations.ranges;
-    if (accept) {
+    if (!accept && this.rollback && this.editor.document === this.originalDocument &&
+        this.editor.document.version === this.rollback.version) {
+      // Restore the exact pre-preview buffer, including unsaved edits and EOLs.
+      const original = this.rollback.text;
+      const restored = await this.editor.edit((builder) => {
+        builder.replace(new vscode.Range(0, 0, this.editor.document.lineCount, 0), original);
+      });
+      if (!restored) throw new Error("Could not roll back the Continue preview.");
+    } else if (accept && removedRanges.length) {
       // Accept all: delete all the red ranges and clear green decorations
       await this.deleteRangeLines(removedRanges.map((r) => r.range));
-    } else {
+    } else if (!accept && (removedRanges.length || this.addedLineDecorations.ranges.length)) {
       await this.unifiedRejectAll();
     }
 
@@ -147,7 +166,6 @@ export class VerticalDiffHandler implements vscode.Disposable {
       this.editor.document.getText(),
     );
 
-    this.cancelled = true;
     this.refreshCodeLens();
     this.dispose();
   }
@@ -156,37 +174,8 @@ export class VerticalDiffHandler implements vscode.Disposable {
     this.disposables.forEach((disposable) => disposable.dispose());
   }
 
-  async queueDiffLine(diffLine: DiffLine | undefined) {
-    if (diffLine) {
-      this._diffLinesQueue.push(diffLine);
-    }
-
-    if (this._queueLock || this.editor !== vscode.window.activeTextEditor) {
-      return;
-    }
-
-    this._queueLock = true;
-
-    while (this._diffLinesQueue.length) {
-      const line = this._diffLinesQueue.shift();
-      if (!line) {
-        break;
-      }
-
-      try {
-        await this._handleDiffLine(line);
-      } catch (e) {
-        // If editor is switched between calling _handleDiffLine and the edit actually being executed
-        this._diffLinesQueue.push(line);
-        break;
-      }
-    }
-
-    this._queueLock = false;
-  }
-
   async run(diffLineGenerator: AsyncGenerator<DiffLine>) {
-    let diffLines = [];
+    const diffLines: DiffLine[] = [];
 
     try {
       // As an indicator of loading
@@ -196,14 +185,21 @@ export class VerticalDiffHandler implements vscode.Disposable {
         if (this.isCancelled) {
           return;
         }
+        // Buffer the preview. Streaming must never modify the live document.
         diffLines.push(diffLine);
-        await this.queueDiffLine(diffLine);
       }
 
-      // Clear deletion buffer
-      await this.insertDeletionBuffer();
-
+      if (this.isCancelled) return;
       const myersDiffs = await this.reapplyWithMyersDiff(diffLines);
+      if (this.isCancelled) return;
+
+      if (!this.hasDiffForCurrentFile()) {
+        await this.clearForFileUri(this.fileUri, false);
+        void vscode.window.showInformationMessage(
+          "Continue found no changes. For a snippet, select the original function and retry Apply.",
+        );
+        return;
+      }
 
       // Scroll to the first diff
       const scrollToLine =
@@ -217,15 +213,9 @@ export class VerticalDiffHandler implements vscode.Disposable {
         this.editor.document.getText(),
       );
 
-      // Reject on user typing
-      // const listener = vscode.workspace.onDidChangeTextDocument((e) => {
-      //   if (URI.equal(e.document.uri.toString(), this.fileUri)) {
-      //     this.clear(false);
-      //     listener.dispose();
-      //   }
-      // });
     } catch (e) {
-      this.clearForFileUri(this.fileUri, false);
+      if (this.isCancelled) return;
+      await this.clearForFileUri(this.fileUri, false);
       throw e;
     }
     return diffLines;
@@ -315,30 +305,15 @@ export class VerticalDiffHandler implements vscode.Disposable {
     this.refreshCodeLens();
   }
 
-  /**
-   * This method is used to apply diff decorations after the intiial stream.
-   * This is to handle scenarios where we miscalculate the original diff blocks,
-   * and decide to follow up with a deterministic algorithm like Myers Diff once
-   * we have received all of the diff lines.
-   */
+  // Render the complete preview in one editor operation.
   async reapplyWithMyersDiff(diffLines: DiffLine[]) {
-    // Diff is messed up without this delay.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
+    if (this.isCancelled) return [];
     await this.ensureCurrentFileIsFocused();
-
-    // First, we reset the original diff by rejecting all pending diff blocks
-    const blocks = this.editorToVerticalDiffCodeLens.get(this.fileUri) ?? [];
-    for (const block of blocks.reverse()) {
-      await this.acceptRejectBlock(
-        false,
-        block.start,
-        block.numGreen,
-        block.numRed,
-        true,
-      );
+    if (this.isCancelled) return [];
+    if (this.editor.document !== this.originalDocument ||
+        this.editor.document.version !== this.originalVersion) {
+      throw new Error("Document changed during generation. Retry on the current text.");
     }
-
     this.clearDecorations();
 
     // Then, get our old/new file content based on the original lines
@@ -367,16 +342,21 @@ export class VerticalDiffHandler implements vscode.Disposable {
       originalDocumentContent.endsWith("\n");
 
     // Add trailing newline only if the original file had one to prevent line count discrepancies
-    const replaceContent =
-      myersDiffs
+    const preview = myersDiffs
         .map((diff) => (diff.type === "old" ? "" : diff.line))
-        .join("\n") + (originalContentEndsWithNewline ? "\n" : "");
+        .join("\n");
+    const replaceContent =
+      originalContentEndsWithNewline && !preview.endsWith("\n") ? preview + "\n" : preview;
 
-    // Then, we insert our diff lines
-    await this.editor.edit((editBuilder) => {
-      editBuilder.replace(this.range, replaceContent),
-        { undoStopAfter: false, undoStopBefore: false };
+    if (!myersDiffs.some((line) => line.type !== "same")) return myersDiffs;
+    const original = this.editor.document.getText();
+    this.previewWrite = Promise.resolve(this.editor.edit((builder) => {
+      builder.replace(this.range, replaceContent);
+    })).then((written) => {
+      if (written) this.rollback = { version: this.originalVersion + 1, text: original };
+      return written;
     });
+    if (!(await this.previewWrite)) throw new Error("VS Code declined the Continue preview.");
 
     // Lastly, we apply decorations
     let numRed = 0;
@@ -416,63 +396,6 @@ export class VerticalDiffHandler implements vscode.Disposable {
     return myersDiffs;
   }
 
-  private async insertDeletionBuffer() {
-    if (this.deletionBuffer.length || this.insertedInCurrentBlock > 0) {
-      const blocks = this.editorToVerticalDiffCodeLens.get(this.fileUri) || [];
-
-      blocks.push({
-        start: this.currentLineIndex - this.insertedInCurrentBlock,
-        numRed: this.deletionBuffer.length,
-        numGreen: this.insertedInCurrentBlock,
-      });
-
-      this.editorToVerticalDiffCodeLens.set(this.fileUri, blocks);
-    }
-
-    if (this.deletionBuffer.length === 0) {
-      this.insertedInCurrentBlock = 0;
-      return;
-    }
-
-    // Insert the block of deleted lines as empty new lines
-    await this.insertTextAboveLine(
-      this.currentLineIndex - this.insertedInCurrentBlock,
-      "\n".repeat(this.deletionBuffer.length - 1),
-    );
-
-    this.removedLineDecorations.addLines(
-      this.currentLineIndex - this.insertedInCurrentBlock,
-      this.deletionBuffer,
-    );
-
-    // Shift green decorations downward
-    this.addedLineDecorations.shiftDownAfterLine(
-      this.currentLineIndex - this.insertedInCurrentBlock,
-      this.deletionBuffer.length,
-    );
-
-    // Update line index, clear buffer
-    for (let i = 0; i < this.deletionBuffer.length; i++) {
-      this.incrementCurrentLineIndex();
-    }
-
-    this.deletionBuffer = [];
-    this.insertedInCurrentBlock = 0;
-    this.refreshCodeLens();
-  }
-
-  private incrementCurrentLineIndex() {
-    this.currentLineIndex++;
-    this.updateIndexLineDecorations();
-    const range = new vscode.Range(
-      this.currentLineIndex,
-      0,
-      this.currentLineIndex,
-      0,
-    );
-    this.editor.revealRange(range, vscode.TextEditorRevealType.Default);
-  }
-
   private async insertTextAboveLine(index: number, text: string) {
     await this.ensureCurrentFileIsFocused();
     await this.editor.edit(
@@ -493,12 +416,6 @@ export class VerticalDiffHandler implements vscode.Disposable {
       },
       { undoStopAfter: false, undoStopBefore: false },
     );
-  }
-
-  private async insertLineAboveIndex(index: number, line: string) {
-    await this.insertTextAboveLine(index, line);
-    this.addedLineDecorations.addLine(index);
-    this.newLinesAdded++;
   }
 
   private async deleteLinesAt(index: number, numLines = 1) {
@@ -539,7 +456,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
     // Highlight the line at the currentLineIndex
     // And lightly highlight all lines between that and endLine
-    if (this.currentLineIndex - this.newLinesAdded >= this.endLine) {
+    if (this.currentLineIndex >= this.endLine) {
       this.editor.setDecorations(indexDecorationType, []);
       this.editor.setDecorations(belowIndexDecorationType, []);
     } else {
@@ -552,7 +469,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
       ]);
       const end = new vscode.Position(this.endLine, 0);
       this.editor.setDecorations(belowIndexDecorationType, [
-        new vscode.Range(start.translate(1), end.translate(this.newLinesAdded)),
+        new vscode.Range(start.translate(1), end),
       ]);
     }
   }
@@ -560,25 +477,6 @@ export class VerticalDiffHandler implements vscode.Disposable {
   private clearIndexLineDecorations() {
     this.editor.setDecorations(belowIndexDecorationType, []);
     this.editor.setDecorations(indexDecorationType, []);
-  }
-
-  private async _handleDiffLine(diffLine: DiffLine) {
-    switch (diffLine.type) {
-      case "same":
-        await this.insertDeletionBuffer();
-        this.incrementCurrentLineIndex();
-        break;
-      case "old":
-        // Add to deletion buffer and delete the line for now
-        this.deletionBuffer.push(diffLine.line);
-        await this.deleteLinesAt(this.currentLineIndex);
-        break;
-      case "new":
-        await this.insertLineAboveIndex(this.currentLineIndex, diffLine.line);
-        this.incrementCurrentLineIndex();
-        this.insertedInCurrentBlock++;
-        break;
-    }
   }
 
   private shiftCodeLensObjects(startLine: number, offset: number) {
@@ -650,12 +548,13 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
     const finalContent = lines.join("\n");
 
-    await this.editor.edit(
+    const restored = await this.editor.edit(
       (editBuilder) => {
         const fullRange = new vscode.Range(0, 0, document.lineCount, 0);
         editBuilder.replace(fullRange, finalContent);
       },
       { undoStopAfter: false, undoStopBefore: false },
     );
+    if (!restored) throw new Error("Could not roll back the Continue preview.");
   }
 }

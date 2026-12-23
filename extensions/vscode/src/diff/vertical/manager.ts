@@ -17,7 +17,6 @@ import { stripImages } from "core/util/messageContent";
 import { getLastNPathParts } from "core/util/uri";
 import { editOutcomeTracker } from "../../extension/EditOutcomeTracker";
 import { VerticalDiffHandler, VerticalDiffHandlerOptions } from "./handler";
-import { getFirstChangedLine } from "./util";
 
 export interface VerticalDiffCodeLens {
   start: number;
@@ -50,8 +49,7 @@ export class VerticalDiffManager {
     options: VerticalDiffHandlerOptions,
   ): VerticalDiffHandler | undefined {
     if (this.fileUriToHandler.has(fileUri)) {
-      this.fileUriToHandler.get(fileUri)?.clear(false);
-      this.fileUriToHandler.delete(fileUri);
+      throw new Error("Another Continue preview is still open for this file.");
     }
     const editor = vscode.window.activeTextEditor;
     if (editor && URI.equal(editor.document.uri.toString(), fileUri)) {
@@ -127,7 +125,7 @@ export class VerticalDiffManager {
     });
   }
 
-  clearForfileUri(fileUri: string | undefined, accept: boolean) {
+  async clearForfileUri(fileUri: string | undefined, accept: boolean) {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (!activeEditor) {
@@ -138,7 +136,9 @@ export class VerticalDiffManager {
 
     const handler = this.fileUriToHandler.get(fileUri);
     if (handler) {
-      handler.clear(accept);
+      this.disableDocumentChangeListener();
+      await handler.clear(accept);
+      if (this.fileUriToHandler.get(fileUri) !== handler) return;
       this.fileUriToHandler.delete(fileUri);
     }
 
@@ -196,7 +196,7 @@ export class VerticalDiffManager {
     );
 
     if (blocks.length === 1) {
-      this.clearForfileUri(fileUri, true);
+      await this.clearForfileUri(fileUri, true);
     } else {
       // Re-enable listener for user changes to file
       this.enableDocumentChangeListener();
@@ -225,12 +225,8 @@ export class VerticalDiffManager {
     // Check for existing handlers in the same file the new one will be created in
     const existingHandler = this.getHandlerForFile(fileUri);
     if (existingHandler) {
-      existingHandler.clear(false);
+      await this.clearForfileUri(fileUri, false);
     }
-
-    await new Promise((resolve) => {
-      setTimeout(resolve, 200);
-    });
 
     // Create new handler with determined start/end
     const diffHandler = this.createVerticalDiffHandler(
@@ -273,6 +269,7 @@ export class VerticalDiffManager {
 
     try {
       this.logDiffs = await diffHandler.run(diffStream);
+      if (diffHandler.isCancelled) return;
 
       // enable a listener for user edits to file while diff is open
       this.enableDocumentChangeListener();
@@ -310,6 +307,7 @@ export class VerticalDiffManager {
 
     const fileUri = editor.document.uri.toString();
 
+    if (this.getHandlerForFile(fileUri)) await this.clearForfileUri(fileUri, false);
     const myersDiffs = myersDiff(oldContent, newContent);
 
     const diffHandler = this.createVerticalDiffHandler(
@@ -336,22 +334,10 @@ export class VerticalDiffManager {
       return;
     }
 
-    await diffHandler.reapplyWithMyersDiff(myersDiffs);
-
-    const scrollToLine = getFirstChangedLine(myersDiffs, 0) ?? 0;
-    const range = new vscode.Range(scrollToLine, 0, scrollToLine, 0);
-    editor.revealRange(range, vscode.TextEditorRevealType.Default);
+    await diffHandler.run((async function* () { yield* myersDiffs; })());
+    if (diffHandler.isCancelled) return;
 
     this.enableDocumentChangeListener();
-
-    await this.webviewProtocol.request("updateApplyState", {
-      streamId,
-      status: "done",
-      numDiffs: this.fileUriToCodeLens.get(fileUri)?.length ?? 0,
-      fileContent: editor.document.getText(),
-      filepath: fileUri,
-      toolCallId,
-    });
   }
 
   async streamEdit({
@@ -431,12 +417,8 @@ export class VerticalDiffManager {
       // startLine += effectiveLineDelta;
       // endLine += effectiveLineDelta;
 
-      await existingHandler.clear(false);
+      await this.clearForfileUri(fileUri, false);
     }
-
-    await new Promise((resolve) => {
-      setTimeout(resolve, 150);
-    });
 
     // Create new handler with determined start/end
     const diffHandler = this.createVerticalDiffHandler(
@@ -495,7 +477,7 @@ export class VerticalDiffManager {
     );
 
     let overridePrompt: ChatMessage[] | undefined;
-    if (llm.promptTemplates?.apply) {
+    if (isApply && llm.promptTemplates?.apply) {
       const filepath = getLastNPathParts(fileUri, 1);
       const rendered = llm.renderPromptTemplate(llm.promptTemplates.apply, [], {
         original_code: rangeContent,
@@ -526,6 +508,13 @@ export class VerticalDiffManager {
 
     const abortManager = ApplyAbortManager.getInstance();
     const abortController = abortManager.get(fileUri);
+    diffHandler.stopProducer = () => abortManager.abort(fileUri);
+    const onAbort = () => {
+      if (!diffHandler.isCancelled && this.getHandlerForFile(fileUri) === diffHandler) {
+        void this.clearForfileUri(fileUri, false);
+      }
+    };
+    abortController.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
       const streamedLines: string[] = [];
@@ -550,6 +539,7 @@ export class VerticalDiffManager {
         );
 
         for await (const line of stream) {
+          if (abortController.signal.aborted) break;
           if (line.type === "new" || line.type === "same") {
             streamedLines.push(line.line);
           }
@@ -558,12 +548,14 @@ export class VerticalDiffManager {
       }
 
       this.logDiffs = await diffHandler.run(recordedStream());
+      if (diffHandler.isCancelled) return;
 
       // enable a listener for user edits to file while diff is open
       this.enableDocumentChangeListener();
 
       if (abortController.signal.aborted) {
-        void vscode.commands.executeCommand("continue.rejectDiff");
+        await this.clearForfileUri(fileUri, false);
+        return;
       }
 
       const fileAfterEdit = `${prefix}${streamedLines.join("\n")}${suffix}`;
@@ -586,6 +578,7 @@ export class VerticalDiffManager {
         throw new Error(message);
       }
     } finally {
+      abortController.signal.removeEventListener("abort", onAbort);
       void vscode.commands.executeCommand(
         "setContext",
         "continue.streamingDiff",

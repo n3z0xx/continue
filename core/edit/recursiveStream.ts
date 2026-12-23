@@ -38,7 +38,7 @@ export async function* recursiveStream(
 
   // Chat-only models can send separate reasoning before the first code
   // token. Keep the roles intact even when no rule supplied a system message.
-  if (type === "edit" && typeof prompt === "string" && llm.supportsCompletions?.() === false) {
+  if (typeof prompt === "string" && llm.supportsCompletions?.() === false) {
     prompt = [{ role: "user", content: prompt }];
   }
 
@@ -91,7 +91,7 @@ export async function* recursiveStream(
 
     for await (const chunk of generator) {
       // SSH fork. Separate reasoning deltas are not replacement source code.
-      if (type === "edit" && chunk.role === "thinking") continue;
+      if (chunk.role === "thinking") continue;
       yield chunk;
       const rendered = renderChatMessage(chunk);
       buffer += rendered;
