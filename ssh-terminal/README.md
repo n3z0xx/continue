@@ -1,13 +1,19 @@
-# Continue SSH Terminal, revision 3
+# Continue SSH Terminal, revision 4
 
 Unofficial fork of [Continue VS Code 2.0.0](https://github.com/continuedev/continue/tree/v2.0.0-vscode). This guide covers VS Code on Windows or Linux connected to a Linux x64 VM through Remote-SSH. The Linux extension host runs foreground commands, streams stdout and stderr, and records the exit status in the tool result. It uses Continue's chat approval and opens no extra command confirmation dialog.
 
-## What changed in revision 3
+## What changed in revision 4
 
 This is a test candidate. Use disposable files in a separate Remote-SSH profile until the live tests below pass.
 
-- Apply now filters separate reasoning messages and respects chat-only routing for string prompts. Put `env.useLegacyCompletionsEndpoint: false` on the Apply model or its Chat fallback (set the key inside the model’s `env` mapping). The code-generation limit still applies. Select the original function to narrow a snippet rewrite. An unchanged preview now reports that no changes were found.
-- Ctrl+I and Apply buffer lines until generation finishes. The editor then displays one diff. Reject stops the producer for that file, waits for a pending write and rolls back without explicitly saving the file. VS Code Auto Save can still write a displayed preview. Disable it for validation. A changed document version during generation requires a retry.
+- Ctrl+I and Chat Apply open a read-only VS Code diff with two in-memory documents under the continue-review scheme. The target stays untouched through generation and review. Reject or close the review tab to discard it. Review one complete proposal at a time. The old per-block shortcuts do not apply changes.
+- Use Accept Diff (Ctrl+Shift+Enter) or Reject Diff (Ctrl+Shift+Backspace) in the review tab, its title buttons or the Continue controls. Accept rechecks the original document identity, version and content, then makes one edit. Previously dirty files remain unsaved by the extension. VS Code's own Auto Save policy still applies to your real edits. Existing Agent tool approval settings remain in force, including automatic acceptance for permitted tools.
+- Apply refuses blank and reasoning-only output. A selected Apply requests only the replacement and skips whole-file shortcuts. Responses repeating surrounding source or expanding beyond four times the selected nonempty line count (minimum threshold 12 lines) are refused. This heuristic may reject legitimate changes or miss reformatted duplicates. Inspect the complete proposal before accepting. A correct full-file change can be retried with no selection.
+- Chat Apply errors stay on the Apply control until retry. Model-backed edits still require sufficient output tokens. For OpenAI-compatible chat endpoints, put useLegacyCompletionsEndpoint: false inside the Apply model's env mapping or the Chat fallback.
+- New target files use an untitled draft. Check new-file save behavior in your Remote-SSH setup before rollout. The packaged verifier exercises simulated host APIs. It does not replace live UI checks.
+
+### Retained from revision 3
+
 - A foreground command reserves its ID during host lookup. Stop can cancel a pending launch, duplicate active IDs are refused, and final output flushes no longer leave a timer behind. Shell syntax can still launch a fully redirected child that outlives the command. Do not rely on Stop to manage jobs after their foreground command has completed.
 - The builder probes Node's strip-only API and reports stderr. It no longer requests transform mode.
 
@@ -36,7 +42,7 @@ Use an actual **Remote-SSH** window, even on a Linux laptop. Opening a local fol
 ## Install on one VM first
 
 1. Keep the previous VSIX for rollback. Back up your Continue configuration and check your current terminal policy. **An existing Automatic preference remains in effect** and the previous pilot's extra confirmation is gone.
-2. Transfer the Linux x64 VSIX to the offline environment. If using the kit, check the VSIX against `SHA256SUMS` with `Get-FileHash -Algorithm SHA256 .\continue-ssh-linux-x64-2.0.0-ssh.3.vsix` on Windows or `sha256sum -c SHA256SUMS` in the extracted kit on Linux.
+2. Transfer the Linux x64 VSIX to the offline environment. If using the kit, check the VSIX against `SHA256SUMS` with `Get-FileHash -Algorithm SHA256 .\continue-ssh-linux-x64-2.0.0-ssh.4.vsix` on Windows or `sha256sum -c SHA256SUMS` in the extracted kit on Linux.
 3. On the VS Code client, merge this setting into **Preferences: Open User Settings (JSON)**. Keep any other entries in `remote.extensionKind`.
 
    ```json
@@ -48,7 +54,7 @@ Use an actual **Remote-SSH** window, even on a Linux laptop. Opening a local fol
 4. Connect to the VM using Remote-SSH and open a single trusted project folder. This fork keeps the extension ID `Continue.continue` and version `2.0.0`. Uninstall the previous copy under **SSH** and reload the window before installing the replacement. Use **Extensions: Install from VSIX...** in the SSH window and verify the extension appears under **SSH**. Alternatively, with the VSIX on the VM, run this from its VS Code integrated terminal.
 
    ```sh
-   code --install-extension ./continue-ssh-linux-x64-2.0.0-ssh.3.vsix --force
+   code --install-extension ./continue-ssh-linux-x64-2.0.0-ssh.4.vsix --force
    ```
 
 5. Open **Preferences: Open Remote Settings (JSON)** for the VM and merge the following. Project settings cannot enable this machine-scoped option.
@@ -59,7 +65,7 @@ Use an actual **Remote-SSH** window, even on a Linux laptop. Opening a local fol
    }
    ```
 
-6. Run **Developer: Reload Window**. Check **Developer: Show Running Extensions** for **Continue SSH Terminal (unofficial fork, revision 3)** on the SSH host. Disable automatic updates for this extension where available so the upstream version cannot replace the fork. Keep the existing model configuration on the VM. The extension host needs access to the inference endpoint. No new proxy or inference server is required for command capture.
+6. Run **Developer: Reload Window**. Check **Developer: Show Running Extensions** for **Continue SSH Terminal (unofficial fork, revision 4)** on the SSH host. Disable automatic updates for this extension where available so the upstream version cannot replace the fork. Keep the existing model configuration on the VM. The extension host needs access to the inference endpoint. No new proxy or inference server is required for command capture.
 
 ## Pick the approval behavior
 
@@ -84,7 +90,9 @@ Start with Ask First. Commands run with your Linux account's privileges and can 
 6. Re-run Ctrl+I on a disposable two-line file with no rules and then with a rule. If using the scripted lab, run `LAB-edit Change 1 to 2.` both times. Expect only `value = 2` in the replacement, with no reasoning sentinel. Reject both previews. With the actual model, check the preview and confirm the model sends separate reasoning deltas before drawing conclusions about the filter.
 7. With the scripted lab, run `LAB-edithuge Change 1 to 2.` on the first line of `value = 1\nother = 3\n`. Reject during reasoning (try 180 ms), during slow code output and after the preview. Check disk bytes, buffer text and dirty state after each. Repeat with an unsaved change on the second line. It should stay in memory and off disk. Accept a completed preview once and check for exactly one replacement. Type during generation and verify the stale preview is discarded.
 8. With the attached file active and no selection, use Chat to request one changed function and press Apply on its code block. Script the second response as the complete updated file with separate reasoning deltas. Verify one proposed function change, no sentinel or unrelated deletions. Repeat with the function selected, then with the real Inkling endpoint. Test an identical response for the no-change message.
-9. Test a local VS Code folder separately. The local background action should still be available.
+9. Repeat empty, whitespace-only and reasoning-only Apply. Expect no preview, no writes and visible feedback. When only a function is selected, return a whole module and check refusal. Retry with only the replacement. Test dropped and over-limit streams and a successful retry.
+10. Set Auto Save to afterDelay at 500 ms in the disposable lab. Observe the source and disk during a completed review for at least 3 seconds. Expect no modification until Accept. Reject, close the tab, switch files, and change the source after the preview opens. Stale Accept should refuse to write. Check the original dirty flag, absence of stale UI, and both title buttons, shortcuts and Chat controls. Restore lab settings afterwards.
+11. Test a local VS Code folder separately. The local background action should still be available.
 
 Each call starts a fresh login shell in the project folder. Use foreground, noninteractive commands with `waitForCompletion: true`. Continue's two-minute timeout applies. For interactive tasks, long builds or servers, use a regular SSH terminal. SSH calls fail before dispatch when capture is off, the extension is running locally, the workspace is untrusted or there are multiple folders. Other remote types retain their upstream behavior.
 
@@ -94,12 +102,12 @@ To roll back, remove this VSIX from the SSH host, reinstall the previous one, re
 
 ## Reproduce the offline package
 
-From the repository root on the `ssh-terminal-r3` branch, use Python 3.10+, Node.js 24 LTS (recommended for built-in TypeScript stripping, also tested locally with 25.2.1) and the [original Linux x64 VSIX](https://marketplace.visualstudio.com/_apis/public/gallery/publishers/Continue/vsextensions/continue/2.0.0/vspackage?targetPlatform=linux-x64). The original SHA-256 must be `e06893353f943dd4ed87d5438474d77ea850e6033abdf2c0694e42cb754c4c22`. The hash is for the uncompressed HTTP response (a ZIP-format VSIX). Save it as `continue-linux-x64-2.0.0.vsix`. The output path must be new.
+From the repository root on the `ssh-terminal-r4` branch, use Python 3.10+, Node.js 24 LTS (recommended for built-in TypeScript stripping, also tested locally with 25.2.1) and the [original Linux x64 VSIX](https://marketplace.visualstudio.com/_apis/public/gallery/publishers/Continue/vsextensions/continue/2.0.0/vspackage?targetPlatform=linux-x64). The original SHA-256 must be `e06893353f943dd4ed87d5438474d77ea850e6033abdf2c0694e42cb754c4c22`. The hash is for the uncompressed HTTP response (a ZIP-format VSIX). Save it as `continue-linux-x64-2.0.0.vsix`. The output path must be new.
 
 ```sh
-python3 ssh-terminal/build.py continue-linux-x64-2.0.0.vsix continue-ssh-linux-x64-2.0.0-ssh.3.vsix
+python3 ssh-terminal/build.py continue-linux-x64-2.0.0.vsix continue-ssh-linux-x64-2.0.0-ssh.4.vsix
 ```
 
 No npm install is required. The script patches the pinned upstream binary distribution using the fork's host and command changes. It updates the extension bundle, GUI bundle, package metadata and VSIX manifest. Other entries, including native dependencies, stay byte-identical after extraction. This is a modified, unofficial VSIX without an upstream signature. ZIP compression may differ between Python environments.
 
-From the repository root run `python3 ssh-terminal/verify.py continue-ssh-linux-x64-2.0.0-ssh.3.vsix` to check the rebuilt package. For the offline kit run `python3 verify.py` from the extracted directory.
+From the repository root run `python3 ssh-terminal/verify.py continue-ssh-linux-x64-2.0.0-ssh.4.vsix` to check the rebuilt package. For the offline kit run `python3 verify.py` from the extracted directory.

@@ -2,15 +2,11 @@ import { ChatMessage, DiffLine, IDE, ILLM, RuleWithSource } from "core";
 import { streamDiffLines } from "core/edit/streamDiffLines";
 import { pruneLinesFromBottom, pruneLinesFromTop } from "core/llm/countTokens";
 import { getMarkdownLanguageTagForFile } from "core/util";
-import * as URI from "uri-js";
 import * as vscode from "vscode";
 
-import { isFastApplyModel } from "../../apply/utils";
 import EditDecorationManager from "../../quickEdit/EditDecorationManager";
-import { handleLLMError } from "../../util/errorHandling";
 import { VsCodeWebviewProtocol } from "../../webviewProtocol";
 
-import { myersDiff } from "core/diff/myers";
 import { ApplyAbortManager } from "core/edit/applyAbortManager";
 import { EDIT_MODE_STREAM_ID } from "core/edit/constants";
 import { stripImages } from "core/util/messageContent";
@@ -30,7 +26,6 @@ export class VerticalDiffManager {
   private fileUriToHandler: Map<string, VerticalDiffHandler> = new Map();
   fileUriToCodeLens: Map<string, VerticalDiffCodeLens[]> = new Map();
 
-  private userChangeListener: vscode.Disposable | undefined;
 
   logDiffs: DiffLine[] | undefined;
 
@@ -38,553 +33,183 @@ export class VerticalDiffManager {
     private readonly webviewProtocol: VsCodeWebviewProtocol,
     private readonly editDecorationManager: EditDecorationManager,
     private readonly ide: IDE,
-  ) {
-    this.userChangeListener = undefined;
-  }
-
-  createVerticalDiffHandler(
-    fileUri: string,
-    startLine: number,
-    endLine: number,
-    options: VerticalDiffHandlerOptions,
-  ): VerticalDiffHandler | undefined {
-    if (this.fileUriToHandler.has(fileUri)) {
-      throw new Error("Another Continue preview is still open for this file.");
-    }
-    const editor = vscode.window.activeTextEditor;
-    if (editor && URI.equal(editor.document.uri.toString(), fileUri)) {
-      const handler = new VerticalDiffHandler(
-        startLine,
-        endLine,
-        editor,
-        this.fileUriToCodeLens,
-        this.clearForfileUri.bind(this),
-        this.refreshCodeLens,
-        options,
-      );
-      this.fileUriToHandler.set(fileUri, handler);
-      return handler;
-    } else {
-      return undefined;
-    }
-  }
+  ) {}
 
   getHandlerForFile(fileUri: string) {
     return this.fileUriToHandler.get(fileUri);
   }
 
-  getStreamIdForFile(fileUri: string): string | undefined {
-    return this.fileUriToHandler.get(fileUri)?.streamId;
+  getStreamIdForFile(fileUri: string) {
+    return this.getHandlerForFile(fileUri)?.streamId;
   }
 
-  // Creates a listener for document changes by user.
-  private enableDocumentChangeListener(): vscode.Disposable | undefined {
-    if (this.userChangeListener) {
-      //Only create one listener per file
-      return;
-    }
-
-    this.userChangeListener = vscode.workspace.onDidChangeTextDocument(
-      (event) => {
-        // Check if there is an active handler for the affected file
-        const fileUri = event.document.uri.toString();
-        const handler = this.getHandlerForFile(fileUri);
-        if (handler) {
-          // If there is an active diff for that file, handle the document change
-          this.handleDocumentChange(event, handler);
-        }
-      },
-    );
-  }
-
-  // Listener for user doc changes is disabled during updates to the text document by continue
-  public disableDocumentChangeListener() {
-    if (this.userChangeListener) {
-      this.userChangeListener.dispose();
-      this.userChangeListener = undefined;
+  resolveReview(target?: string | vscode.Uri, streamId?: string) {
+    const uri = target?.toString() ?? vscode.window.activeTextEditor?.document.uri.toString();
+    if (!uri) return;
+    for (const [file, handler] of this.fileUriToHandler) {
+      if (typeof streamId === "string" && streamId && streamId !== handler.streamId) continue;
+      if (uri === file || uri === handler.document.uri.fsPath || handler.owns(uri) ||
+          uri === handler.document.uri.toString()) return file;
     }
   }
 
-  private handleDocumentChange(
-    event: vscode.TextDocumentChangeEvent,
-    handler: VerticalDiffHandler,
-  ) {
-    // Loop through each change in the event
-    event.contentChanges.forEach((change) => {
-      // Calculate the number of lines added or removed
-      const linesAdded = change.text.split("\n").length - 1;
-      const linesDeleted = change.range.end.line - change.range.start.line;
-      const lineDelta = linesAdded - linesDeleted;
-
-      // Update the diff handler with the new line delta
-      handler.updateLineDelta(
-        event.document.uri.toString(),
-        change.range.start.line,
-        lineDelta,
-      );
-    });
+  private context() {
+    const handlers = [...this.fileUriToHandler.values()];
+    void vscode.commands.executeCommand("setContext", "continue.diffVisible", handlers.length > 0);
+    void vscode.commands.executeCommand("setContext", "continue.streamingDiff",
+      handlers.some(handler => !handler.canAccept && !handler.isCancelled));
   }
 
-  async clearForfileUri(fileUri: string | undefined, accept: boolean) {
-    if (!fileUri) {
-      const activeEditor = vscode.window.activeTextEditor;
-      if (!activeEditor) {
-        return;
-      }
-      fileUri = activeEditor.document.uri.toString();
-    }
+  private message(error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/token limit|context length|context window/i.test(message))
+      return "Token limit reached. Reduce the edit or increase the model output budget.";
+    if (/premature|abort|timeout|socket|network|fetch failed|ECONN/i.test(message))
+      return "Stream interrupted. Check the inference server and retry.";
+    if (/^(No source|No changes|Reply exceeds|Document changed|VS Code refused|Edit applied|The target|Another Continue|Open a source|No model|Config not)/.test(message))
+      return message;
+    console.error("Continue review failed", error);
+    return "Could not generate the review. Check Continue logs and retry.";
+  }
 
+  async reportFailure(streamId: string | undefined, error: unknown, filepath?: string, toolCallId?: string) {
+    const applyError = this.message(error);
+    void vscode.window.showErrorMessage("Continue: " + applyError);
+    if (streamId) await this.webviewProtocol.request("updateApplyState",
+      { streamId, filepath, status: "closed", numDiffs: 0, applyError, toolCallId });
+  }
+
+  async clearForfileUri(fileUri: string, accept: boolean, failure?: unknown) {
     const handler = this.fileUriToHandler.get(fileUri);
-    if (handler) {
-      this.disableDocumentChangeListener();
-      await handler.clear(accept);
-      if (this.fileUriToHandler.get(fileUri) !== handler) return;
+    if (!handler || handler.isCancelled || (accept && !handler.canAccept)) return false;
+    const { streamId, toolCallId } = handler.options;
+    try {
+      await handler.settle(accept);
+    } catch (error) {
+      failure = error;
+    } finally {
       this.fileUriToHandler.delete(fileUri);
+      this.context();
     }
-
-    this.disableDocumentChangeListener();
-
-    void vscode.commands.executeCommand(
-      "setContext",
-      "continue.diffVisible",
-      false,
-    );
-
-    void this.webviewProtocol.request(
-      "focusContinueInputWithoutClear",
-      undefined,
-    );
+    if (failure) {
+      await this.reportFailure(streamId, failure, fileUri, toolCallId);
+      return false;
+    }
+    if (streamId) await this.webviewProtocol.request("updateApplyState", {
+      streamId, filepath: fileUri, toolCallId, status: "closed", numDiffs: 0,
+      fileContent: handler.document.getText(),
+      applyError: !accept && toolCallId ? "Edit rejected." : undefined,
+    });
+    return true;
   }
 
-  async acceptRejectVerticalDiffBlock(
-    accept: boolean,
-    fileUri?: string,
-    index?: number,
+  // Old block shortcuts must never accept an entire review implicitly.
+  acceptRejectVerticalDiffBlock(_accept: boolean, _fileUri?: string, _index?: number) {
+    if (this.fileUriToHandler.size) void vscode.window.showInformationMessage(
+      "Use Accept Diff or Reject Diff in the Continue review tab for the complete proposal.");
+  }
+
+  private async review(
+    editor: vscode.TextEditor, range: vscode.Range, stream: AsyncGenerator<DiffLine>,
+    options: Omit<VerticalDiffHandlerOptions, "onClose">, direct?: string,
+    controller?: AbortController, target?: string,
   ) {
-    if (!fileUri) {
-      const activeEditor = vscode.window.activeTextEditor;
-      if (!activeEditor) {
+    const file = target ?? editor.document.uri.toString();
+    if (editor.document.uri.scheme === VerticalDiffHandler.scheme)
+      throw new Error("Open a source file before applying changes.");
+    if (this.fileUriToHandler.has(file))
+      throw new Error("Another Continue preview is still open for this file.");
+    const onClose = () => {
+      if (this.fileUriToHandler.get(file) === handler) void this.clearForfileUri(file, false);
+    };
+    const handler = new VerticalDiffHandler(editor.document, range, { ...options, onClose });
+    this.fileUriToHandler.set(file, handler);
+    this.context();
+    this.editDecorationManager.clear();
+    if (controller) {
+      handler.stopProducer = () => ApplyAbortManager.getInstance().abort(file);
+      controller.signal.addEventListener("abort", onClose, { once: true });
+    }
+    try {
+      if (controller?.signal.aborted) {
+        await this.clearForfileUri(file, false);
         return;
       }
-      fileUri = activeEditor.document.uri.toString();
-    }
-
-    if (typeof index === "undefined") {
-      index = 0;
-    }
-
-    const blocks = this.fileUriToCodeLens.get(fileUri);
-    const block = blocks?.[index];
-    if (!blocks || !block) {
-      return;
-    }
-
-    const handler = this.getHandlerForFile(fileUri);
-    if (!handler) {
-      return;
-    }
-
-    // Disable listening to file changes while continue makes changes
-    this.disableDocumentChangeListener();
-
-    // CodeLens object removed from editorToVerticalDiffCodeLens here
-    await handler.acceptRejectBlock(
-      accept,
-      block.start,
-      block.numGreen,
-      block.numRed,
-    );
-
-    if (blocks.length === 1) {
-      await this.clearForfileUri(fileUri, true);
-    } else {
-      // Re-enable listener for user changes to file
-      this.enableDocumentChangeListener();
-    }
-
-    this.refreshCodeLens();
-  }
-
-  async streamDiffLines(
-    diffStream: AsyncGenerator<DiffLine>,
-    instant: boolean,
-    streamId: string,
-    toolCallId?: string,
-  ) {
-    vscode.commands.executeCommand("setContext", "continue.diffVisible", true);
-
-    // Get the current editor fileUri/range
-    let editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      return;
-    }
-    const fileUri = editor.document.uri.toString();
-    const startLine = 0;
-    const endLine = editor.document.lineCount - 1;
-
-    // Check for existing handlers in the same file the new one will be created in
-    const existingHandler = this.getHandlerForFile(fileUri);
-    if (existingHandler) {
-      await this.clearForfileUri(fileUri, false);
-    }
-
-    // Create new handler with determined start/end
-    const diffHandler = this.createVerticalDiffHandler(
-      fileUri,
-      startLine,
-      endLine,
-      {
-        instant,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
-          void this.webviewProtocol.request("updateApplyState", {
-            streamId,
-            status,
-            numDiffs,
-            fileContent,
-            filepath: fileUri,
-            toolCallId,
-          }),
-        streamId,
-      },
-    );
-
-    if (!diffHandler) {
-      console.warn("Issue occurred while creating new vertical diff handler");
-      return;
-    }
-
-    if (editor.selection) {
-      // Unselect the range
-      editor.selection = new vscode.Selection(
-        editor.selection.active,
-        editor.selection.active,
-      );
-    }
-
-    vscode.commands.executeCommand(
-      "setContext",
-      "continue.streamingDiff",
-      true,
-    );
-
-    try {
-      this.logDiffs = await diffHandler.run(diffStream);
-      if (diffHandler.isCancelled) return;
-
-      // enable a listener for user edits to file while diff is open
-      this.enableDocumentChangeListener();
-    } catch (e) {
-      this.disableDocumentChangeListener();
-      const handled = await handleLLMError(e);
-      if (!handled) {
-        let message = "Error streaming diffs";
-        if (e instanceof Error) {
-          message += `: ${e.message}`;
-        }
-        throw new Error(message);
-      }
+      const result = await handler.run(stream, direct);
+      if (!result || handler.isCancelled) return;
+      this.logDiffs = result.lines;
+      this.context();
+      if (options.streamId) await this.webviewProtocol.request("updateApplyState", {
+        streamId: options.streamId, filepath: file, status: "done", numDiffs: 1,
+        fileContent: result.content, toolCallId: options.toolCallId,
+      });
+      return result.content;
+    } catch (error) {
+      if (!handler.isCancelled) await this.clearForfileUri(file, false, error);
     } finally {
-      vscode.commands.executeCommand(
-        "setContext",
-        "continue.streamingDiff",
-        false,
-      );
+      controller?.signal.removeEventListener("abort", onClose);
     }
   }
 
-  async instantApplyDiff(
-    oldContent: string,
-    newContent: string,
-    streamId: string,
-    toolCallId?: string,
-  ) {
-    vscode.commands.executeCommand("setContext", "continue.diffVisible", true);
-
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      return;
-    }
-
-    const fileUri = editor.document.uri.toString();
-
-    if (this.getHandlerForFile(fileUri)) await this.clearForfileUri(fileUri, false);
-    const myersDiffs = myersDiff(oldContent, newContent);
-
-    const diffHandler = this.createVerticalDiffHandler(
-      fileUri,
-      0,
-      editor.document.lineCount - 1,
-      {
-        instant: true,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
-          void this.webviewProtocol.request("updateApplyState", {
-            streamId,
-            status,
-            numDiffs,
-            fileContent,
-            filepath: fileUri,
-            toolCallId,
-          }),
-        streamId,
-      },
-    );
-
-    if (!diffHandler) {
-      console.warn("Issue occurred while creating vertical diff handler");
-      return;
-    }
-
-    await diffHandler.run((async function* () { yield* myersDiffs; })());
-    if (diffHandler.isCancelled) return;
-
-    this.enableDocumentChangeListener();
+  async reviewFile(editor: vscode.TextEditor, streamId: string, toolCallId: string | undefined,
+    stream?: AsyncGenerator<DiffLine>, direct?: string, target?: string) {
+    const doc = editor.document;
+    return this.review(editor, new vscode.Range(0, 0, doc.lineCount, 0),
+      stream ?? (async function* () {})(), { streamId, toolCallId }, direct, undefined, target);
   }
 
   async streamEdit({
-    input,
-    llm,
-    streamId,
-    quickEdit,
-    range,
-    newCode,
-    toolCallId,
-    rulesToInclude,
-    isApply,
+    input, llm, streamId, range, newCode, toolCallId, rulesToInclude, isApply,
   }: {
-    input: string;
-    llm: ILLM;
-    streamId?: string;
-    quickEdit?: string;
-    range?: vscode.Range;
-    newCode?: string;
-    toolCallId?: string;
-    rulesToInclude: undefined | RuleWithSource[];
-    isApply: boolean;
+    input: string; llm: ILLM; streamId?: string; quickEdit?: string; range?: vscode.Range;
+    newCode?: string; toolCallId?: string; rulesToInclude: undefined | RuleWithSource[]; isApply: boolean;
   }): Promise<string | undefined> {
-    void vscode.commands.executeCommand(
-      "setContext",
-      "continue.diffVisible",
-      true,
-    );
-
-    let editor = vscode.window.activeTextEditor;
-
-    if (!editor) {
-      return undefined;
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.uri.scheme === VerticalDiffHandler.scheme) {
+      await this.reportFailure(streamId, new Error("Open a source file before editing."));
+      return;
     }
-
-    const fileUri = editor.document.uri.toString();
-
-    let startLine, endLine: number;
-
-    if (range) {
-      startLine = range.start.line;
-      endLine = range.end.line;
-    } else {
-      startLine = editor.selection.start.line;
-      endLine = editor.selection.end.line;
+    const doc = editor.document;
+    const file = doc.uri.toString();
+    if (this.fileUriToHandler.has(file)) {
+      void vscode.window.showWarningMessage("Finish the current Continue review first.");
+      return;
     }
-
-    // Check for existing handlers in the same file the new one will be created in
-    const existingHandler = this.getHandlerForFile(fileUri);
-
-    if (existingHandler) {
-      if (quickEdit) {
-        // Previous diff was a quickEdit
-        // Check if user has highlighted a range
-        let rangeBool =
-          startLine !== endLine ||
-          editor.selection.start.character !== editor.selection.end.character;
-
-        // Check if the range is different from the previous range
-        let newRangeBool =
-          startLine !== existingHandler.range.start.line ||
-          endLine !== existingHandler.range.end.line;
-
-        if (!rangeBool || !newRangeBool) {
-          // User did not highlight a new range -> use start/end from the previous quickEdit
-          startLine = existingHandler.range.start.line;
-          endLine = existingHandler.range.end.line;
-        }
-      }
-
-      // Clear the previous handler
-      // This allows the user to edit above the changed area,
-      // but extra delta was added for each line generated by Continue
-      // Before adding this back, we need to distinguish between human and Continue
-      // let effectiveLineDelta =
-      //   existingHandler.getLineDeltaBeforeLine(startLine);
-      // startLine += effectiveLineDelta;
-      // endLine += effectiveLineDelta;
-
-      await this.clearForfileUri(fileUri, false);
-    }
-
-    // Create new handler with determined start/end
-    const diffHandler = this.createVerticalDiffHandler(
-      fileUri,
-      startLine,
-      endLine,
-      {
-        instant: isFastApplyModel(llm),
-        input,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
-          streamId &&
-          void this.webviewProtocol.request("updateApplyState", {
-            streamId,
-            status,
-            numDiffs,
-            fileContent,
-            filepath: fileUri,
-            toolCallId,
-          }),
-        streamId,
-      },
-    );
-
-    if (!diffHandler) {
-      console.warn("Issue occurred while creating new vertical diff handler");
-      return undefined;
-    }
-
-    let selectedRange = diffHandler.range;
-
-    // Only if the selection is empty, use exact prefix/suffix instead of by line
-    if (selectedRange.isEmpty) {
-      selectedRange = new vscode.Range(
-        editor.selection.start.with(undefined, 0),
-        editor.selection.end.with(undefined, Number.MAX_SAFE_INTEGER),
-      );
-    }
-
-    const rangeContent = editor.document.getText(selectedRange);
-    const prefix = pruneLinesFromTop(
-      editor.document.getText(
-        new vscode.Range(new vscode.Position(0, 0), selectedRange.start),
-      ),
-      llm.contextLength / 4,
-      llm.model,
-    );
-    const suffix = pruneLinesFromBottom(
-      editor.document.getText(
-        new vscode.Range(
-          selectedRange.end,
-          new vscode.Position(editor.document.lineCount, 0),
-        ),
-      ),
-      llm.contextLength / 4,
-      llm.model,
-    );
-
-    let overridePrompt: ChatMessage[] | undefined;
-    if (isApply && llm.promptTemplates?.apply) {
-      const filepath = getLastNPathParts(fileUri, 1);
+    const requested = range ?? editor.selection;
+    const target = doc.validateRange(isApply ? requested :
+      new vscode.Range(requested.start.line, 0,
+        requested.end.line > requested.start.line && requested.end.character === 0 ?
+          requested.end.line - 1 : requested.end.line, Number.MAX_SAFE_INTEGER));
+    const highlighted = doc.getText(target);
+    const original = doc.getText();
+    const prefix = pruneLinesFromTop(original.slice(0, doc.offsetAt(target.start)), llm.contextLength / 4, llm.model);
+    const suffix = pruneLinesFromBottom(original.slice(doc.offsetAt(target.end)), llm.contextLength / 4, llm.model);
+    const selectedApply = isApply && highlighted !== original;
+    let override: ChatMessage[] | undefined;
+    if (selectedApply) {
+      override = [{ role: "user", content: [
+        "Modify only the selected source. Return ONLY the replacement for this selection.",
+        "Preserve indentation. No markdown, explanations, imports or neighboring code outside the selection.",
+        "ORIGINAL CODE", highlighted, "SUGGESTED EDIT", newCode ?? "",
+      ].join("\n") }];
+    } else if (isApply && llm.promptTemplates?.apply) {
       const rendered = llm.renderPromptTemplate(llm.promptTemplates.apply, [], {
-        original_code: rangeContent,
-        new_code: newCode ?? "",
-        filepath,
+        original_code: highlighted, new_code: newCode ?? "", filepath: getLastNPathParts(file, 1),
       });
-      overridePrompt =
-        typeof rendered === "string"
-          ? [{ role: "user", content: rendered }]
-          : rendered;
+      override = typeof rendered === "string" ? [{ role: "user", content: rendered }] : rendered;
     }
-
-    if (editor.selection) {
-      // Unselect the range
-      editor.selection = new vscode.Selection(
-        editor.selection.active,
-        editor.selection.active,
-      );
+    const controller = ApplyAbortManager.getInstance().get(file);
+    const stream = streamDiffLines({
+      highlighted, prefix, suffix, input, language: getMarkdownLanguageTagForFile(file),
+      type: isApply ? "apply" : "edit", newCode: newCode ?? "",
+      includeRulesInSystemMessage: !!rulesToInclude && !isApply, modelTitle: llm.title ?? llm.model,
+    }, llm, controller, override, rulesToInclude);
+    const fileAfterEdit = await this.review(editor, target, stream,
+      { input, streamId, toolCallId, selectedApply }, undefined, controller);
+    if (fileAfterEdit && !isApply) {
+      await this.trackEditInteraction({ model: llm, filepath: file, prompt: input, fileAfterEdit });
     }
-
-    void vscode.commands.executeCommand(
-      "setContext",
-      "continue.streamingDiff",
-      true,
-    );
-
-    this.editDecorationManager.clear();
-
-    const abortManager = ApplyAbortManager.getInstance();
-    const abortController = abortManager.get(fileUri);
-    diffHandler.stopProducer = () => abortManager.abort(fileUri);
-    const onAbort = () => {
-      if (!diffHandler.isCancelled && this.getHandlerForFile(fileUri) === diffHandler) {
-        void this.clearForfileUri(fileUri, false);
-      }
-    };
-    abortController.signal.addEventListener("abort", onAbort, { once: true });
-
-    try {
-      const streamedLines: string[] = [];
-
-      async function* recordedStream() {
-        const stream = streamDiffLines(
-          {
-            highlighted: rangeContent,
-            prefix,
-            suffix,
-            input,
-            language: getMarkdownLanguageTagForFile(fileUri),
-            type: isApply ? "apply" : "edit",
-            newCode: newCode ?? "",
-            includeRulesInSystemMessage: !!rulesToInclude && !isApply,
-            modelTitle: llm.title ?? llm.model,
-          },
-          llm,
-          abortController,
-          overridePrompt,
-          rulesToInclude,
-        );
-
-        for await (const line of stream) {
-          if (abortController.signal.aborted) break;
-          if (line.type === "new" || line.type === "same") {
-            streamedLines.push(line.line);
-          }
-          yield line;
-        }
-      }
-
-      this.logDiffs = await diffHandler.run(recordedStream());
-      if (diffHandler.isCancelled) return;
-
-      // enable a listener for user edits to file while diff is open
-      this.enableDocumentChangeListener();
-
-      if (abortController.signal.aborted) {
-        await this.clearForfileUri(fileUri, false);
-        return;
-      }
-
-      const fileAfterEdit = `${prefix}${streamedLines.join("\n")}${suffix}`;
-      await this.trackEditInteraction({
-        model: llm,
-        filepath: fileUri,
-        prompt: input,
-        fileAfterEdit,
-      });
-
-      return fileAfterEdit;
-    } catch (e) {
-      this.disableDocumentChangeListener();
-      const handled = await handleLLMError(e);
-      if (!handled) {
-        let message = "Error streaming edit diffs";
-        if (e instanceof Error) {
-          message += `: ${e.message}`;
-        }
-        throw new Error(message);
-      }
-    } finally {
-      abortController.signal.removeEventListener("abort", onAbort);
-      void vscode.commands.executeCommand(
-        "setContext",
-        "continue.streamingDiff",
-        false,
-      );
-    }
+    return fileAfterEdit;
   }
 
   async trackEditInteraction({

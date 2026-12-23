@@ -385,128 +385,209 @@ async function test() {
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });
 
-// Exercise the shipped manager, handler and Reject command with an asynchronous
-// editor. Only the model stream, line diff, decoration store and host are doubles.
+// Load the exact VSIX dispatcher, manager, handler and command. The source
+// document, VS Code tab API and model line stream are controlled test doubles.
 async function testPreviews() {
-  const uri = "file:///test.py";
-  const old = { type: "old", line: "value = 1" };
-  const next = { type: "new", line: "value = 2" };
-  const original = old.line + "\nother = unsaved\n";
+  class Uri {
+    constructor({scheme, path}) { Object.assign(this, {scheme, path, fsPath:path}); }
+    static from(parts) { return new Uri(parts); }
+    static parse(value) { const i = value.indexOf(":"); return new Uri({scheme:value.slice(0,i), path:value.slice(i+1)}); }
+    toString() { return this.scheme + ":" + this.path; }
+  }
   class Range {
-    constructor(a, b, c, d) {
-      this.start = typeof a === "number" ? {line: a, character: b} : a;
-      this.end = typeof a === "number" ? {line: c, character: d} : b;
-    }
+    constructor(a,b,c,d) { this.start={line:a,character:b}; this.end={line:c,character:d}; }
+    get isEmpty() { return this.start.line === this.end.line && this.start.character === this.end.character; }
   }
-  class Decorations {
-    ranges = [];
-    addLine(line, text) {
-      const range = new Range(line, 0, line, 0);
-      this.ranges.push(text === undefined ? range : { range, line: text });
-    }
-    clear() { this.ranges = []; }
-  }
-  const disposable = () => ({dispose() {}});
+  class TabInputTextDiff { constructor(original, modified) { Object.assign(this,{original,modified}); } }
+  const listeners = new Set(), tabs = [], states = [], errors = [];
+  let provider, editor, proposed, controller, opening;
   const host = {
-    commands: { executeCommand() {} }, workspace: { onDidChangeTextDocument: disposable },
-    window: { onDidChangeActiveTextEditor: disposable, showInformationMessage() {} },
-    TextEditorRevealType: {}, Range, Selection: Range, Position: class {},
+    Uri, Range, TabInputTextDiff, EndOfLine:{LF:1,CRLF:2},
+    window: {
+      showErrorMessage: msg => errors.push(msg),
+      showTextDocument: async doc => {
+        assert.equal(editor.document, doc);
+        return host.window.activeTextEditor = editor;
+      },
+      tabGroups: {
+        all:[{tabs}],
+        onDidChangeTabs(fn) { listeners.add(fn); return {dispose:()=>listeners.delete(fn)}; },
+        async close(closed) {
+          for (const tab of closed) {
+            assert(tabs.includes(tab));
+            tabs.splice(tabs.indexOf(tab), 1);
+          }
+          for (const fn of listeners) fn({closed});
+          host.window.activeTextEditor = editor;
+        },
+      },
+    },
+    workspace: {
+      registerTextDocumentContentProvider(scheme, p) {
+        assert.equal(scheme,"continue-review"); provider = p; return {dispose(){}};
+      },
+    },
+    commands: {
+      async executeCommand(name, left, right) {
+        if (name === "setContext") return;
+        assert.equal(name,"vscode.diff");
+        assert.equal(provider.provideTextDocumentContent(left),editor.document.getText());
+        proposed = provider.provideTextDocumentContent(right);
+        assert.equal(right.scheme,"continue-review");
+        if (opening) await opening();
+        tabs.push({input:new TabInputTextDiff(left,right)});
+        host.window.activeTextEditor = {document:{uri:right}};
+      },
+    },
   };
-  const equal = {equal: (a, b) => a === b};
   const ctx = {
-    Error, vscode18: host, vscode19: host, URI10: equal, URI11: equal,
-    RemovedLineDecorationManager: Decorations, AddedLineDecorationManager: Decorations,
-    belowIndexDecorationType: {}, indexDecorationType: {}, console,
-    getMarkdownLanguageTagForFile: () => "python", isFastApplyModel: () => true,
-    pruneLinesFromTop: () => "", pruneLinesFromBottom: () => "",
-    myersDiff: () => [old, next], handleLLMError: async () => false,
-    DataLogger: {getInstance() {}}, editOutcomeTracker: {recordEditOutcome() {}},
+    vscode18:host,vscode19:host,vscode37:host, Error, console,
+    INFINITE_STREAM_SAFETY:0.9, countTokens:x=>x.length,
+    getMarkdownLanguageTagForFile:()=>"python",getUriPathBasename:()=>"module.py",
+    pruneLinesFromTop:x=>x,pruneLinesFromBottom:x=>x,
+    ApplyAbortManager:{getInstance:()=>({get:()=>controller,abort:()=>controller.abort()})},
+    editOutcomeTracker:{recordEditOutcome(){}},DataLogger:{getInstance(){}},
   };
   vm.runInNewContext([
-    section("function getFirstChangedLine(diff,", "var init_util17"),
-    section("VerticalDiffHandler = class {", "\n  }\n});", js.indexOf("// src/diff/vertical/handler.ts")),
-    section("VerticalDiffManager = class {", "\n  }\n});", js.indexOf("// src/diff/vertical/manager.ts")),
+    section("async function* streamLines(streamCompletion,", "async function* generateLines("),
+    section("async function* streamDiff(oldLines,", "var init_streamDiff"),
+    section("async function* recursiveStream(llm,", "function appendTokenToLastMessage("),
+    section("VerticalDiffHandler = class VerticalDiffHandler", "\n  }\n});"),
+    section("VerticalDiffManager = class {", "\n  }\n});"),
+    section("ApplyManager = class {", "\n  }\n});", js.indexOf("// src/apply/ApplyManager.ts")),
     section("async function processDiff(", "var init_processDiff"),
-  ].join("\n"), ctx);
-  for (const stage of ["before", "mid", "writing", "done", "stale", "error", "unchanged", "accept"]) {
-    const gate = deferred();
-    function deferred() {
-      let resolve;
-      const promise = new Promise(r => { resolve = r; });
-      return {promise, resolve};
-    }
-    const waiting = deferred();
-    const messages = [];
-    host.window.showInformationMessage = text => messages.push(text);
-    ctx.myersDiff = () => stage === "unchanged" ? [{ ...old, type: "same" }] : [old, next];
-    let text = original, writes = 0, saves = 0;
-    const controller = new AbortController();
-    ctx.ApplyAbortManager = {getInstance: () => ({get: () => controller, abort: () => controller.abort()})};
-    const document = { uri, version: 5, get lineCount() {return text.split("\n").length;},
-      getText(range) { return range?.end?.line === 0 ? text.split("\n")[0] : text; } };
-    host.window.activeTextEditor = {
-      document, selection: new Range(0, 0, 0, 9), revealRange() {}, setDecorations() {},
-      async edit(callback) {
+  ].join("\n"),ctx);
+  const protocol = {request:async (name, data)=>{ if (name === "updateApplyState") states.push(data); }};
+  const manager = new ctx.VerticalDiffManager(protocol,{clear(){}},{});
+  manager.trackEditInteraction = async()=>{};
+  const llm = {model:"test",contextLength:8192};
+  const apply = new ctx.ApplyManager({}, protocol, manager,
+    {loadConfig:async()=>({config:{selectedModelByRole:{chat:llm}}})});
+  const base = "import math\n\ndef twice(n):\n    return n + n\n\ndef rounded(n):\n    return round(n)\n";
+  const updated = base.replace("n + n","2 * n");
+  const fragment = "def twice(n):\n    return 2 * n";
+  function deferred() { let resolve; const promise = new Promise(r=>resolve=r); return {promise,resolve}; }
+  const scenarios = ["empty","thoughtOnly","blank","fullInsideSelection","broad","selected",
+    "afterDelay","dirtyReject","dirtyAccept","accept","stale","staleGeneration","before",
+    "mid","opening","closedTab","ctrlI","unchanged","token","dropped","emptyFile","instant","search","crlf"];
+  for (const stage of scenarios) {
+    states.length=errors.length=0;
+    controller=new AbortController();
+    proposed=opening=undefined;
+    const start = deferred(), release = deferred();
+    const scoped = ["fullInsideSelection","broad","selected"].includes(stage);
+    const dirty = stage.startsWith("dirty");
+    const initial = stage === "emptyFile" ? "" : stage === "crlf" ? base.replaceAll("\n","\r\n") : base;
+    let text=initial, disk=initial, writes=0, saves=0;
+    if (dirty) text += "# unsaved\n";
+    const original=text;
+    const doc = {
+      uri:Uri.parse("file:/module.py"),version:9,isDirty:dirty,eol:stage==="crlf"?2:1,
+      get lineCount(){return text.split("\n").length;},
+      validateRange:r=>r,
+      offsetAt(p) {
+        const a=text.split("\n");
+        if(p.line>=a.length)return text.length;
+        return a.slice(0,p.line).reduce((n,s)=>n+s.length+1,0)+Math.min(p.character,a[p.line].length);
+      },
+      getText(r){return r?text.slice(this.offsetAt(r.start),this.offsetAt(r.end)):text;},
+      async save(){saves++;disk=text;this.isDirty=false;return true;},
+    };
+    editor=host.window.activeTextEditor={
+      document:doc,selection:scoped?new Range(2,0,4,0):new Range(0,0,0,0),
+      async edit(fn){
         writes++;
-        let replacement;
-        callback({
-          replace(range, value) { replacement = value + (range.end.line === 0 ? text.slice(text.indexOf("\n")) : ""); },
-          delete() { replacement = text.slice(text.indexOf("\n") + 1); },
-        });
-        if (stage === "writing" && writes === 1) { waiting.resolve(); await gate.promise; }
-        text = replacement;
-        document.version++;
+        fn({replace(r,value){text=text.slice(0,doc.offsetAt(r.start))+value+text.slice(doc.offsetAt(r.end));}});
+        doc.version++;doc.isDirty=true;
         return true;
       },
     };
-    const states = [];
-    const protocol = {request(name, data) { if (data) states.push(data.status); }};
-    const ide = {openFile() {}, readFile: () => text, saveFile() { saves++; }};
-    const manager = new ctx.VerticalDiffManager(protocol, {clear() {}}, ide);
-    manager.trackEditInteraction = async () => {};
-    ctx.streamDiffLines = async function* () {
-      if (stage === "before") { waiting.resolve(); await gate.promise; }
-      yield old;
-      if (stage === "error") throw Error("model failed");
-      yield next;
-      if (stage === "mid" || stage === "stale") { waiting.resolve(); await gate.promise; }
+    const source=doc.uri.toString();
+    const settle=(action,target)=>ctx.processDiff(action,{}, {}, {}, manager,target);
+    const wait=async()=>{start.resolve();await release.promise;};
+    if(stage==="opening")opening=wait;
+    async function* output(){
+      if(stage==="before")await wait();
+      yield {type:"old",line:"old"};
+      if(stage==="mid"||stage==="staleGeneration")await wait();
+      if(stage==="token")throw Error("Token limit reached");
+      if(stage==="dropped")throw Error("Premature close");
+      const response=stage==="unchanged"?base:stage==="blank"?"  \n ":
+        stage==="selected"||stage==="ctrlI"?fragment:stage==="broad"?"many\n".repeat(25):
+        updated+(dirty?"# unsaved\n":"");
+      for(const line of response.trimEnd().split("\n"))yield {type:"new",line};
+    }
+    ctx.streamDiffLines=(options,model,signal,override)=>{
+      if(stage==="empty"||stage==="thoughtOnly") {
+        const response = {
+          completionOptions:{maxTokens:10},
+          async *streamChat() {
+            if(stage==="thoughtOnly")yield {role:"thinking",content:"SENTINEL".repeat(256)};
+          },
+        };
+        const completion=ctx.recursiveStream(response,controller,"apply",[{role:"user",content:"edit"}]);
+        return ctx.streamDiff(options.highlighted.split("\n"),ctx.streamLines(completion));
+      }
+      if(scoped) {
+        assert.match(override[0].content,/ONLY the replacement/);
+        assert(!override[0].content.includes("rounded"));
+      }
+      return output();
     };
-    const run = manager.streamEdit({input: "test", llm: {model: "test", contextLength: 8192},
-      streamId: "test", isApply: stage === "mid" || stage === "done"});
-    const resolve = (action) => ctx.processDiff(action, {webviewProtocol: protocol}, ide, {}, manager, uri);
-    if (stage === "error") {
-      await assert.rejects(run, /model failed/);
-    } else if (stage === "unchanged") {
-      await run;
-      assert.equal(writes, 0);
-      assert.match(messages[0], /no changes/);
-    } else if (stage === "done" || stage === "accept") {
-      await run;
-      assert.equal(writes, 1);
-      assert(states.includes("done"));
-      await resolve(stage === "done" ? "reject" : "accept");
-    } else {
-      await Promise.race([waiting.promise, run]);
-      assert.equal(text, original);
-      if (stage === "stale") {
-        text += "manual change";
-        document.version++;
-        gate.resolve();
-        await assert.rejects(run, /Document changed/);
-      } else {
-        const closing = resolve("reject");
-        await new Promise(r => setImmediate(r));
-        assert(controller.signal.aborted);
-        gate.resolve();
-        await Promise.all([closing, run]);
-        assert(!states.includes("done"));
+    ctx.applyCodeBlock=async()=>{
+      assert(!scoped,"selection entered full-file path");
+      return {isInstantApply:stage==="instant",diffLinesGenerator:output()};
+    };
+    const run=stage==="ctrlI"?manager.streamEdit({input:"change",llm,streamId:stage,
+      range:new Range(2,0,4,0),isApply:false}):
+      apply.applyToFile({streamId:stage,filepath:source,text:stage==="search"?updated:fragment,isSearchAndReplace:stage==="search"});
+    if(["before","mid","opening","staleGeneration"].includes(stage)){
+      await Promise.race([start.promise,run]);
+      if(stage==="staleGeneration"){text+="manual";doc.version++;}
+      else {await settle("reject",source);assert(controller.signal.aborted);}
+      release.resolve();
+    }
+    await run;
+    assert.equal(writes+saves,0,stage+" wrote before Accept");
+    assert.equal(disk,initial);
+    const failure={empty:/No source/,thoughtOnly:/No source/,blank:/No source/,fullInsideSelection:/exceeds selection/,
+      broad:/exceeds selection/,unchanged:/No changes/,token:/Token limit/,dropped:/interrupted/,staleGeneration:/Document changed/}[stage];
+    if(failure){
+      assert.match(states.at(-1)?.applyError??"",failure,stage);
+      assert.equal(tabs.length,0);
+      await settle("accept",source);
+    }else if(!["before","mid","opening"].includes(stage)){
+      assert.equal(tabs.length,1,stage+" "+errors.join());
+      assert.equal(states.at(-1).status,"done");
+      const expected=stage==="emptyFile"?fragment:original.replace("n + n","2 * n");
+      assert.equal(proposed,expected,stage);
+      if(stage==="closedTab"){
+        await host.window.tabGroups.close([...tabs]);
+        await new Promise(r=>setImmediate(r));
+      }else if(stage==="dirtyReject"||stage==="afterDelay"){
+        if(stage==="afterDelay"&&doc.isDirty)await doc.save();
+        await settle("reject",tabs[0].input.modified);
+        assert.equal(doc.isDirty,dirty);
+      }else{
+        if(stage==="stale"){text+="manual";doc.version++;}
+        await Promise.all([settle("accept"),settle("accept",source)]);
+        if(stage==="stale")assert.match(states.at(-1).applyError,/Document changed/);
+        else {
+          assert.equal(text,expected,stage);
+          assert.equal(writes,1);
+          assert.equal(saves,dirty?0:1);
+          assert.equal(disk,dirty?initial:expected);
+        }
       }
     }
-    assert.equal(saves, stage === "accept" ? 1 : 0, stage);
-    assert.equal(text, stage === "stale" ? original + "manual change" :
-      stage === "accept" ? original.replace("1", "2") : original, stage);
-    assert.equal(manager.getHandlerForFile(uri), undefined);
-    if (["before", "mid", "error", "stale"].includes(stage)) assert.equal(writes, 0);
+    if(!writes) {
+      assert.equal(text,original+(stage.startsWith("stale")?"manual":""),stage);
+      assert.equal(saves,0);
+    }
+    assert.equal(manager.getHandlerForFile(source),undefined,stage);
+    assert.equal(tabs.length+listeners.size+ctx.VerticalDiffHandler.contents.size,0,stage);
   }
-  console.log("Passed Reject before/mid/write/done, unsaved text, stale version, unchanged output, error and Accept");
+  assert(gui.includes("n.applyError=t.applyError"));
+  assert(gui.includes('role:"alert",title:e.applyState.applyError'));
+  console.log("Passed "+scenarios.length+" virtual preview, scope, Apply, stale and Auto Save simulations");
 }

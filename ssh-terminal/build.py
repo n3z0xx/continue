@@ -43,25 +43,24 @@ def compile_ts(fragment):
 
 
 def patch_previews(js):
-    # Reuse the TypeScript methods directly. Keep esbuild's constructors
-    # (parameter properties require transform mode) and resolve renamed imports.
-    for name, first, anchor, vs, uri in [
-        ("handler", "  private async ensureCurrentFileIsFocused()", "      async ensureCurrentFileIsFocused()", "vscode18", "URI10"),
-        ("manager", "  createVerticalDiffHandler(", "      createVerticalDiffHandler(fileUri,", "vscode19", "URI11"),
+    # Resolve the pinned bundle's renamed imports. Keep only the constructors
+    # with TypeScript parameter properties, which require transform mode.
+    root = ROOT / "extensions/vscode/src"
+    ts = (root / "diff/vertical/handler.ts").read_text(encoding="utf8")
+    handler = compile_ts(ts[ts.index("class VerticalDiffHandler {"):])
+    start = js.index("    VerticalDiffHandler = class {")
+    end = js.index("\n    };\n  }\n});", start)
+    js = js[:start] + "    VerticalDiffHandler = " + handler.replace("vscode.", "vscode18.").replace('"vscode18.diff"', '"vscode.diff"').rstrip()[:-1] + js[end:]
+    for path, first, anchor, vs in [
+        ("diff/vertical/manager.ts", "  getHandlerForFile(", "      createVerticalDiffHandler(fileUri,", "vscode19"),
+        ("apply/ApplyManager.ts", "  async applyToFile(", "      async applyToFile({", "vscode37"),
     ]:
-        path = ROOT / f"extensions/vscode/src/diff/vertical/{name}.ts"
-        ts = path.read_text(encoding="utf8")
+        ts = (root / path).read_text(encoding="utf8")
         cls = compile_ts("class Preview {\n" + ts[ts.index(first):])
         methods = cls.split("\n", 1)[1].rstrip()[:-1].rstrip()
-        methods = methods.replace("vscode.", vs + ".").replace("URI.", uri + ".")
         start = js.index(anchor)
         end = js.index("\n    };\n  }\n});", start)
-        js = js[:start] + indent(methods, "    ") + js[end:]
-    for unused in ("            this.queueDiffLine(void 0);", "      insertedInCurrentBlock = 0;",
-                   "      newLinesAdded = 0;", "      deletionBuffer = [];", "      _diffLinesQueue = [];", "      _queueLock = false;"):
-        js = replace(js, unused + "\n", "")
-    anchor = "        this.currentLineIndex = startLine;"
-    js = replace(js, anchor, "        this.originalDocument = editor.document;\n        this.originalVersion = editor.document.version;\n" + anchor)
+        js = js[:start] + indent(methods.replace("vscode.", vs + "."), "    ") + js[end:]
     js = replace(js, "          void processDiff(", "          await processDiff(", 2)
     start = js.index("async function processDiff(action,")
     end = js.index("var init_processDiff", start)
@@ -120,7 +119,13 @@ def patch_gui(gui):
     anchor = 'f?"Running":r,f&&a&&b.jsx("a",{href:"#",onClick:'
     gui = replace(gui, anchor, anchor.replace("f&&a&&", "f&&a&&!window.continueSshForegroundOnly&&"))
     anchor = '"chat/moveTerminalProcessToBackground",async({toolCallId:e},{dispatch:t,getState:n,extra:r})=>{'
-    return replace(gui, anchor, anchor + "if(window.continueSshForegroundOnly)return;")
+    gui = replace(gui, anchor, anchor + "if(window.continueSshForegroundOnly)return;")
+    gui = replace(gui, "n.status=t.status??n.status,n.numDiffs=t.numDiffs",
+                  "n.applyError=t.applyError,n.status=t.status??n.status,n.numDiffs=t.numDiffs")
+    anchor = 'b.jsx("span",{className:"xs:inline hidden",children:"Apply"})'
+    gui = replace(gui, anchor, 'e.applyState?.applyError?b.jsxs("span",{role:"alert",title:e.applyState.applyError,className:"text-error whitespace-normal",children:[e.applyState.applyError," Retry"]}):' + anchor)
+    anchor = 'const a=i.status!=="canceled";A2(i,a,!0,r.ideMessenger);'
+    return replace(gui, anchor, 'if(e.applyError&&i.status!=="canceled"){const toolCallId=e.toolCallId;t(Wx({toolCallId}));t(Uc({toolCallId,contextItems:[{name:"Apply failed",description:"",content:e.applyError}]}));t(q4({toolCallId}));return;}' + anchor)
 
 
 def build(src, dst):
@@ -140,6 +145,8 @@ def build(src, dst):
 
         key = "continue.enableSshCommandCapture"
         settings(pkg)[key] = settings(PACKAGE)[key]
+        pkg["contributes"]["menus"]["editor/title"][:0] = PACKAGE["contributes"]["menus"]["editor/title"][:2]
+        next(c for c in pkg["contributes"]["commands"] if c["command"] == "continue.acceptDiff")["icon"] = "$(check)"
         manifest = z.read("extension.vsixmanifest").decode()
         manifest = replace(manifest, "<DisplayName>"+old+"</DisplayName>", "<DisplayName>"+DISPLAY+"</DisplayName>")
         desc = '<Description xml:space="preserve">'

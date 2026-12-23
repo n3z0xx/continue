@@ -74,7 +74,11 @@ export function ApplyActions(props: ApplyActionsProps) {
             >
               <div className="text-lightgray flex items-center gap-1">
                 <PlayIcon className="h-3.5 w-3.5" />
-                <span className="xs:inline hidden">Apply</span>
+                {props.applyState?.applyError ? (
+                  <span role="alert" title={props.applyState.applyError} className="text-error whitespace-normal">
+                    {props.applyState.applyError} Retry
+                  </span>
+                ) : <span className="xs:inline hidden">Apply</span>}
               </div>
             </button>
           </HoverItem>

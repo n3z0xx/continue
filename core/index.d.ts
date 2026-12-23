@@ -1484,6 +1484,7 @@ export type ApplyStateStatus =
   | "closed"; // All changes have been applied. Note that for new files, we immediately set the status to "closed"
 
 export interface ApplyState {
+  applyError?: string;
   streamId: string;
   status?: ApplyStateStatus;
   numDiffs?: number;
