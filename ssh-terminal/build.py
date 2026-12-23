@@ -48,6 +48,9 @@ def patch_previews(js):
     root = ROOT / "extensions/vscode/src"
     ts = (root / "diff/vertical/handler.ts").read_text(encoding="utf8")
     handler = compile_ts(ts[ts.index("class VerticalDiffHandler {"):])
+    handler = replace(handler, "await writeFile(", 'await require("node:fs/promises").writeFile(')
+    handler = replace(handler, "await realpath(", 'await require("node:fs/promises").realpath(', 2)
+    handler = handler.replace("hostPath.", 'require("node:path").')
     start = js.index("    VerticalDiffHandler = class {")
     end = js.index("\n    };\n  }\n});", start)
     js = js[:start] + "    VerticalDiffHandler = " + handler.replace("vscode.", "vscode18.").replace('"vscode18.diff"', '"vscode.diff"').rstrip()[:-1] + js[end:]
@@ -62,6 +65,11 @@ def patch_previews(js):
         end = js.index("\n    };\n  }\n});", start)
         js = js[:start] + indent(methods.replace("vscode.", vs + "."), "    ") + js[end:]
     js = replace(js, "          void processDiff(", "          await processDiff(", 2)
+    start = js.index('        this.onWebview("edit/sendPrompt",')
+    end = js.index('        this.onWebview("edit/clearDecorations",', start)
+    inline = source("extensions/vscode/src/extension/VsCodeMessenger.ts",
+                    '    this.onWebview("edit/sendPrompt",', '    this.onWebview("edit/clearDecorations",')
+    js = js[:start] + indent(inline.replace("vscode.", "vscode39."), "    ") + "\n" + js[end:]
     start = js.index("async function processDiff(action,")
     end = js.index("var init_processDiff", start)
     ts = (ROOT / "extensions/vscode/src/diff/processDiff.ts").read_text(encoding="utf8")
@@ -116,6 +124,13 @@ def patch_js(js):
 
 
 def patch_gui(gui):
+    start = gui.index('xa("edit/streamResponse",')
+    end = gui.index('Pf=xa("edit/exit",', start)
+    thunk = gui[start:end]
+    thunk = replace(thunk, "n(ENe());const{selectedContextItems", 'n(ENe());let sent=false,cancelled=false;const reject=event=>{if(event.key!=="Backspace"||!event.shiftKey||!(event.ctrlKey||event.metaKey))return;event.preventDefault();event.stopPropagation();cancelled=true;if(sent)r.ideMessenger.post("rejectDiff",{filepath:t[0].filepath})};window.addEventListener("keydown",reject,true);try{const{selectedContextItems')
+    thunk = replace(thunk, ',l=await r.ideMessenger.request("edit/sendPrompt"', ';if(cancelled){n(Pf({}));return}sent=true;const l=await r.ideMessenger.request("edit/sendPrompt"')
+    thunk = replace(thunk, 'if(n(Hg()),l.status==="error")throw new Error(l.error)', 'if(l.status==="error")throw new Error(l.error)}finally{window.removeEventListener("keydown",reject,true);n(Hg())}')
+    gui = gui[:start] + thunk + gui[end:]
     anchor = 'f?"Running":r,f&&a&&b.jsx("a",{href:"#",onClick:'
     gui = replace(gui, anchor, anchor.replace("f&&a&&", "f&&a&&!window.continueSshForegroundOnly&&"))
     anchor = '"chat/moveTerminalProcessToBackground",async({toolCallId:e},{dispatch:t,getState:n,extra:r})=>{'

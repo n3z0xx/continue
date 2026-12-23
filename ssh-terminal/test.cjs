@@ -402,7 +402,7 @@ async function testPreviews() {
   const listeners = new Set(), tabs = [], states = [], errors = [];
   let provider, editor, proposed, controller, opening;
   const host = {
-    Uri, Range, TabInputTextDiff, EndOfLine:{LF:1,CRLF:2},
+    Uri, Range, TabInputTextDiff, TabInputText:class {}, EndOfLine:{LF:1,CRLF:2},
     window: {
       showErrorMessage: msg => errors.push(msg),
       showTextDocument: async doc => {
@@ -419,10 +419,12 @@ async function testPreviews() {
           }
           for (const fn of listeners) fn({closed});
           host.window.activeTextEditor = editor;
+          return true;
         },
       },
     },
     workspace: {
+      textDocuments:[],
       registerTextDocumentContentProvider(scheme, p) {
         assert.equal(scheme,"continue-review"); provider = p; return {dispose(){}};
       },
@@ -431,7 +433,7 @@ async function testPreviews() {
       async executeCommand(name, left, right) {
         if (name === "setContext") return;
         assert.equal(name,"vscode.diff");
-        assert.equal(provider.provideTextDocumentContent(left),editor.document.getText());
+        assert.equal(provider.provideTextDocumentContent(left),right.path.endsWith("/module.py")?editor.document.getText():"");
         proposed = provider.provideTextDocumentContent(right);
         assert.equal(right.scheme,"continue-review");
         if (opening) await opening();
@@ -440,7 +442,24 @@ async function testPreviews() {
       },
     },
   };
+  const outDir = path.resolve(path.dirname(process.argv[2]));
+  const Parser = new Function("__commonJS","init_importMetaUrl","require","__dirname","__filename",
+    section("var require_tree_sitter = __commonJS(", "// ../../core/util/treeSitter.ts") +
+    "\nreturn require_tree_sitter();")(policy.__commonJS,()=>{},require,outDir,process.argv[2]);
+  await Parser.init();
+  const languages = {};
+  for (const [ext,language] of Object.entries({py:"python",ts:"typescript",js:"javascript"})) {
+    languages[ext] = await Parser.Language.load(path.join(outDir,"tree-sitter-wasms","tree-sitter-"+language+".wasm"));
+  }
   const ctx = {
+    require, setTimeout, EDIT_MODE_STREAM_ID:"edit",
+    getParserForFile:async file=>{
+      const language=languages[file.split(".").pop()];
+      if(!language)return;
+      const parser=new Parser();
+      parser.setLanguage(language);
+      return parser;
+    },
     vscode18:host,vscode19:host,vscode37:host, Error, console,
     INFINITE_STREAM_SAFETY:0.9, countTokens:x=>x.length,
     getMarkdownLanguageTagForFile:()=>"python",getUriPathBasename:()=>"module.py",
@@ -544,7 +563,11 @@ async function testPreviews() {
     if(["before","mid","opening","staleGeneration"].includes(stage)){
       await Promise.race([start.promise,run]);
       if(stage==="staleGeneration"){text+="manual";doc.version++;}
-      else {await settle("reject",source);assert(controller.signal.aborted);}
+      else {
+        if(stage==="opening")host.window.activeTextEditor=undefined;
+        await settle("reject",stage==="opening"?undefined:source);
+        assert(controller.signal.aborted);
+      }
       release.resolve();
     }
     await run;
@@ -587,6 +610,146 @@ async function testPreviews() {
     assert.equal(manager.getHandlerForFile(source),undefined,stage);
     assert.equal(tabs.length+listeners.size+ctx.VerticalDiffHandler.contents.size,0,stage);
   }
+  // Probe real WASM declarations independently of the scripted model adapter.
+  const validate = async (ext, prefix, selected, suffix, reply) => {
+    const receiver = {document:{uri:{path:"fixture."+ext}},closed:false};
+    await ctx.VerticalDiffHandler.prototype.assertSelection.call(receiver,reply,prefix,suffix,selected);
+  };
+  const pyBefore="import math\n\ndef square(n):\n    return n ** 2\n\n";
+  const pyOld="def twice(n):\n    return n + n\n";
+  const pyAfter="\ndef rounded(n):\n    return math.ceil(n)\n";
+  const reformatted="from math import ceil\ndef square( n ):\n    return n**2\ndef twice(n):\n    return n * 2\ndef rounded( n ):\n    return ceil(n)\n";
+  const scoped=reply=>validate("py",pyBefore,pyOld,pyAfter,reply);
+  await assert.rejects(scoped(reformatted),/exceeds selection/);
+  await assert.rejects(scoped(pyBefore+fragment+"\n"+pyAfter),/exceeds selection/);
+  await assert.rejects(scoped("def square( n ):\n    return n**2\n"),/exceeds selection/);
+  await scoped("def twice(n):\n    if n != 2:\n        return n * 2\n    return n ** 2\n");
+  await scoped("def twice(n):\n"+"    # additional explanation\n".repeat(13)+"    return n * 2\n");
+  await scoped("def twice(n):\n    def helper(x):\n        return x * 2\n    return helper(n)\n");
+  await validate("py",pyBefore+"def twice(n):\n    return ","n + n","\n"+pyAfter,"n * 2");
+  for (const ext of ["ts","js"]) {
+    const args=[ext,"class Counter {\n  square(n) { return n*n; }\n",
+      "  twice(n) { return n+n; }\n","  rounded(n) { return Math.ceil(n); }\n}\n"];
+    await validate(...args,"  twice(n) { return n*2; }\n");
+    await assert.rejects(validate(...args,"  twice(n){return n*2;}\n  square( n ){ return n**2; }\n"),/exceeds selection/);
+    await assert.rejects(validate(...args,"  rounded( n ){ return n*2; }\n"),/exceeds selection/);
+  }
+  await validate("ts","@Component({selector: 'x-app'})\nexport class App {\n",
+    "  twice(n: number) { return n+n; }\n","  count = signal(0);\n}\n",
+    "  twice(n: number) { return n*2; }\n");
+  await assert.rejects(validate("none",pyBefore,pyOld,pyAfter,reformatted),/exceeds selection/);
+  console.log("Passed bundled Python, TypeScript, JavaScript scope tests and fallback");
+
+  // Stop before the configuration promise settles, while another editor is
+  // active, with no editor during tab activation and across ticket reuse.
+  const source=editor.document.uri.toString();
+  const gate=deferred();
+  let launched=false;
+  const startup=manager.submitInline(source,async cancelled=>{
+    await gate.promise;
+    if(!cancelled())launched=true;
+  });
+  const unrelated=Uri.parse("file:/unrelated.py");
+  host.window.activeTextEditor={document:{uri:unrelated}};
+  await ctx.processDiff("reject",{}, {}, {}, manager);
+  assert(manager.pending.has(source));
+  host.window.activeTextEditor=undefined;
+  const second=manager.reserve(unrelated.toString(),"second");
+  await ctx.processDiff("reject",{}, {}, {}, manager);
+  assert.equal(manager.pending.size,2);
+  second.release();
+  await ctx.processDiff("reject",{}, {}, {}, manager);
+  const retry=manager.reserve(source,"retry");
+  gate.resolve();
+  await startup;
+  assert.equal(launched,false);
+  assert.equal(manager.pending.size,1);
+  retry.release();
+  assert.equal(manager.pending.size,0);
+  host.window.activeTextEditor=editor;
+  assert.match(manager.message(Error("HTTP 400: bad request")),/HTTP 400/);
+  assert.match(manager.message({response:{status:503}}),/HTTP 503/);
+  assert.match(manager.message(Error("429 Too Many Requests")),/HTTP 429/);
+  assert(gui.includes('window.addEventListener("keydown",reject,true)'));
+  assert(gui.includes('window.removeEventListener("keydown",reject,true)'));
+  console.log("Passed cold cancellation, ambiguous focus, ticket reuse and HTTP feedback");
+
+  // Exercise the shipped webview listener both before and after the
+  // host request. The editor may not yet have a shortcut context.
+  for (const phase of ["setup","sent"]) {
+    const ready=deferred(), resume=deferred();
+    let listener, requests=0, rejects=0;
+    const window = {
+      addEventListener(name,fn,capture){assert.equal(name,"keydown");assert(capture);listener=fn;},
+      removeEventListener(name,fn){assert.equal(fn,listener);listener=undefined;},
+    };
+    const start=gui.indexOf('xa("edit/streamResponse",');
+    const end=gui.indexOf('Pf=xa("edit/exit",',start);
+    assert(start>=0&&end>start);
+    const thunk=vm.runInNewContext(gui.slice(start,end-1), {
+      window, xa:(name,fn)=>fn, xH:fn=>fn(), ENe:()=>{}, Hg:()=>{}, Pf:()=>{}, u2:s=>s,
+      kNe:async()=>{if(phase==="setup"){ready.resolve();await resume.promise;}return {selectedContextItems:[],content:"test"};},
+    });
+    const messenger={
+      request:async()=>{requests++;ready.resolve();await resume.promise;return {status:"success"};},
+      post:(name,data)=>{assert.equal(name,"rejectDiff");assert.equal(data.filepath,source);rejects++;},
+    };
+    const run=thunk({editorState:{},codeToEdit:[{filepath:source}]},{dispatch:x=>x,getState:()=>({}),extra:{ideMessenger:messenger}});
+    await Promise.race([ready.promise,run]);
+    listener({key:"Backspace",shiftKey:true,ctrlKey:true,preventDefault(){},stopPropagation(){}});
+    resume.resolve();await run;
+    assert.equal(listener,undefined);
+    assert.equal(requests,phase==="setup"?0:1);
+    assert.equal(rejects,requests);
+  }
+  console.log("Passed webview cancellation before and during host dispatch");
+
+  // Exclusive file creation using the host filesystem in a new private directory.
+  const tmp=fs.mkdtempSync(path.join(require("node:os").tmpdir(),"continue-r5-"));
+  host.workspace.isTrusted=true;
+  host.workspace.getWorkspaceFolder=()=>({uri:{fsPath:tmp}});
+  const create = new ctx.ApplyManager({fileExists:async()=>false}, protocol, manager, {});
+  const actualShow = host.window.showTextDocument;
+  const input="value = 8\n";
+  const prevText=editor.document.getText();
+  try {
+    for(const mode of ["reject","accept","race","draft","draftAfter","sameName"]){
+      const filename=path.join(tmp,mode+".py");
+      const dest=Uri.from({scheme:"file",path:filename});
+      let shown=0;
+      host.window.showTextDocument=async uri=>{assert.equal(uri.fsPath,filename);shown++;};
+      const draft={uri:Uri.from({scheme:"untitled",path:filename}),isDirty:true,getText:()=>"unsaved"};
+      if(mode==="draft")host.workspace.textDocuments.push(draft);
+      if(mode==="sameName")fs.writeFileSync(filename,"protected");
+      host.window.activeTextEditor=editor;
+      await create.applyToFile({streamId:"new-"+mode,filepath:dest.toString(),text:input});
+      assert.equal(fs.existsSync(filename),mode==="sameName");
+      if(mode==="draft"){
+        assert.match(states.at(-1).applyError,/already open/);
+        assert.equal(tabs.length,0);
+      }else{
+        assert.equal(tabs.length,1,mode+" "+errors.at(-1));
+        assert.equal(proposed,input);
+        if(mode==="race")fs.writeFileSync(filename,"protected");
+        if(mode==="draftAfter")host.workspace.textDocuments.push(draft);
+        await ctx.processDiff(mode==="reject"?"reject":"accept",{}, {}, {}, manager);
+        if(mode==="accept")assert.equal(fs.readFileSync(filename,"utf8"),input);
+        else if(mode==="race"||mode==="sameName"){
+          assert.equal(fs.readFileSync(filename,"utf8"),"protected");
+          assert.match(states.at(-1).applyError,/already exists/);
+        }else assert(!fs.existsSync(filename));
+      }
+      assert.equal(shown,mode==="accept"?1:0);
+      assert.equal(editor.document.getText(),prevText);
+      assert.equal(tabs.length+listeners.size+manager.pending.size+manager.fileUriToHandler.size,0);
+      host.workspace.textDocuments=[];
+    }
+  } finally {
+    host.window.showTextDocument=actualShow;
+    for (const name of ["accept.py","race.py","sameName.py"]) fs.rmSync(path.join(tmp,name),{force:true});
+    fs.rmdirSync(tmp);
+  }
+  console.log("Passed virtual new-file review, exclusive creation, conflicting drafts and Reject");
   assert(gui.includes("n.applyError=t.applyError"));
   assert(gui.includes('role:"alert",title:e.applyState.applyError'));
   console.log("Passed "+scenarios.length+" virtual preview, scope, Apply, stale and Auto Save simulations");

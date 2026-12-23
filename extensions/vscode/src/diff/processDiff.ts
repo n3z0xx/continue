@@ -17,7 +17,7 @@ export async function processDiff(
   streamId?: string,
   toolCallId?: string,
 ) {
-  const file = verticalDiffManager.resolveReview(newFileUri, streamId);
+  const file = verticalDiffManager.resolveReview(newFileUri, streamId, action === "reject");
   if (!file) return;
   const id = verticalDiffManager.getStreamIdForFile(file);
   if (!(await verticalDiffManager.clearForfileUri(file, action === "accept"))) return;

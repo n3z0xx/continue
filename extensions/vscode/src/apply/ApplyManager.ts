@@ -18,24 +18,30 @@ export class ApplyManager {
 
   async applyToFile({ streamId, filepath, text, toolCallId, isSearchAndReplace }: ApplyToFilePayload) {
     const manager = this.verticalDiffManager;
+    let ticket: ReturnType<VerticalDiffManager["reserve"]> | undefined;
     try {
       if (!text.trim()) throw new Error("No source code in the suggestion.");
       let editor = vscode.window.activeTextEditor;
       const requested = filepath ? vscode.Uri.parse(filepath) : editor?.document.uri;
       if (!requested || requested.scheme === "continue-review") throw new Error("Open a source file to apply changes.");
       const file = requested.toString();
-      if (manager.getHandlerForFile(file)) throw new Error("Another Continue preview is still open for this file.");
+      ticket = manager.reserve(file, streamId, toolCallId);
       if (editor?.document.uri.toString() !== file) {
-        if (await this.ide.fileExists(file)) {
+        const exists = await this.ide.fileExists(file);
+        if (ticket.cancelled) return;
+        if (exists) {
           await this.ide.openFile(file);
+          if (ticket.cancelled) return;
           editor = vscode.window.activeTextEditor;
           if (!editor || editor.document.uri.toString() !== file) throw new Error("The target file could not be opened.");
         } else {
-          // No placeholder file on disk before approval.
-          if (requested.scheme !== "file") throw new Error("Open a source file to apply changes.");
-          const doc = await vscode.workspace.openTextDocument(requested.with({ scheme: "untitled" }));
-          if (doc.isDirty || doc.getText()) throw new Error("Document changed. Review the existing draft.");
-          editor = await vscode.window.showTextDocument(doc, { preview: false });
+          if (requested.scheme !== "file" || requested.authority || requested.query || requested.fragment)
+            throw new Error("The target must be a local workspace file on the extension host.");
+          await this.webviewProtocol.request("updateApplyState", {
+            streamId, filepath: file, status: "streaming", fileContent: text, originalFileContent: "", toolCallId,
+          });
+          if (!ticket.cancelled) await manager.reviewNewFile(requested, text, streamId, toolCallId);
+          return;
         }
       }
       const doc = editor.document;
@@ -50,6 +56,7 @@ export class ApplyManager {
       await this.webviewProtocol.request("updateApplyState", {
         streamId, filepath: file, status: "streaming", fileContent: text, originalFileContent, toolCallId,
       });
+      if (ticket.cancelled) return;
       checkTarget();
       if (isSearchAndReplace || !originalFileContent.trim()) {
         await manager.reviewFile(editor, streamId, toolCallId, undefined, text, file);
@@ -58,12 +65,14 @@ export class ApplyManager {
       const { config } = await this.configHandler.loadConfig();
       const llm = config?.selectedModelByRole.apply ?? config?.selectedModelByRole.chat;
       if (!llm) throw new Error("No model configured for Apply or Chat.");
+      if (ticket.cancelled) return;
       checkTarget();
       // Only a whole-file request may take the deterministic whole-file path.
       if (selection.isEmpty) {
         const controller = ApplyAbortManager.getInstance().get(file);
         const plan = await applyCodeBlock(originalFileContent, text,
           getUriPathBasename(file), llm, controller);
+        if (ticket.cancelled) return;
         checkTarget();
         if (plan.isInstantApply) {
           await manager.reviewFile(editor, streamId, toolCallId, plan.diffLinesGenerator);
@@ -76,7 +85,9 @@ export class ApplyManager {
         rulesToInclude: undefined, isApply: true,
       });
     } catch (error) {
-      await manager.reportFailure(streamId, error, filepath, toolCallId);
+      if (!ticket?.cancelled) await manager.reportFailure(streamId, error, filepath, toolCallId);
+    } finally {
+      ticket?.release();
     }
   }
 }

@@ -43,27 +43,92 @@ export class VerticalDiffManager {
     return this.getHandlerForFile(fileUri)?.streamId;
   }
 
-  resolveReview(target?: string | vscode.Uri, streamId?: string) {
-    const uri = target?.toString() ?? vscode.window.activeTextEditor?.document.uri.toString();
-    if (!uri) return;
+  // A ticket exists before config and model lookup. Object identity prevents
+  // a delayed continuation from stealing a later request for the same file.
+  private pending = new Map<string, { streamId: string; toolCallId?: string; cancelled: boolean }>();
+
+  reserve(file: string, streamId: string, toolCallId?: string) {
+    if (this.pending.has(file) || this.fileUriToHandler.has(file)) {
+      throw new Error("Another Continue preview is still open for this file.");
+    }
+    const ticket = { streamId, toolCallId, cancelled: false };
+    this.pending.set(file, ticket);
+    this.context();
+    return {
+      get cancelled() { return ticket.cancelled; },
+      release: () => {
+        if (this.pending.get(file) === ticket) {
+          this.pending.delete(file);
+          this.context();
+        }
+      },
+    };
+  }
+
+  resolveReview(target?: string | vscode.Uri, streamId?: string, reject = false) {
+    const active = vscode.window.activeTextEditor;
+    const input = vscode.window.tabGroups.activeTabGroup?.activeTab?.input;
+    const tabUri = input instanceof vscode.TabInputTextDiff ? input.modified :
+      input instanceof vscode.TabInputText ? input.uri : undefined;
+    const uri = target?.toString() ?? active?.document.uri.toString() ?? tabUri?.toString();
+    const matches = (id?: string) => typeof streamId !== "string" || !streamId || id === streamId;
     for (const [file, handler] of this.fileUriToHandler) {
-      if (typeof streamId === "string" && streamId && streamId !== handler.streamId) continue;
-      if (uri === file || uri === handler.document.uri.fsPath || handler.owns(uri) ||
-          uri === handler.document.uri.toString()) return file;
+      if (!matches(handler.streamId)) continue;
+      if (uri && (uri === file || uri === handler.document?.uri.fsPath || handler.owns(uri) ||
+          uri === handler.document?.uri.toString())) return file;
+    }
+    if (!reject) return;
+    if (uri && this.pending.has(uri) && matches(this.pending.get(uri)?.streamId)) return uri;
+    // During a diff transition the window can temporarily have no editor.
+    // Only an unambiguous in-flight request may be cancelled in this gap.
+    if (uri || target || this.pending.size + this.fileUriToHandler.size !== 1) return;
+    const candidates = new Set<string>();
+    for (const [file, handler] of this.fileUriToHandler) {
+      if (!handler.canAccept && !handler.isCancelled && matches(handler.streamId)) candidates.add(file);
+    }
+    for (const [file, ticket] of this.pending) {
+      if (matches(ticket.streamId)) candidates.add(file);
+    }
+    if (candidates.size === 1) return [...candidates][0];
+  }
+
+  async submitInline(file: string, generate: (cancelled: () => boolean) => Promise<string | undefined>) {
+    const ticket = this.reserve(file, EDIT_MODE_STREAM_ID);
+    const doc = vscode.window.activeTextEditor?.document;
+    const version = doc?.version;
+    try {
+      return await generate(() => {
+        if (ticket.cancelled) return true;
+        if (!doc || doc.uri.toString() !== file || doc.version !== version ||
+            doc !== vscode.window.activeTextEditor?.document) {
+          throw new Error("Document changed during edit startup. Retry.");
+        }
+        return false;
+      });
+    } catch (error) {
+      if (!ticket.cancelled) await this.reportFailure(EDIT_MODE_STREAM_ID, error, file);
+      return undefined;
+    } finally {
+      ticket.release();
     }
   }
 
   private context() {
     const handlers = [...this.fileUriToHandler.values()];
-    void vscode.commands.executeCommand("setContext", "continue.diffVisible", handlers.length > 0);
+    void vscode.commands.executeCommand("setContext", "continue.diffVisible", handlers.length > 0 || this.pending.size > 0);
     void vscode.commands.executeCommand("setContext", "continue.streamingDiff",
-      handlers.some(handler => !handler.canAccept && !handler.isCancelled));
+      this.pending.size > 0 || handlers.some(handler => !handler.canAccept && !handler.isCancelled));
   }
 
   private message(error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     if (/token limit|context length|context window/i.test(message))
       return "Token limit reached. Reduce the edit or increase the model output budget.";
+    const failure = error as { status?: number; statusCode?: number; response?: { status?: number } };
+    const status = failure?.status ?? failure?.statusCode ?? failure?.response?.status ??
+      message.match(/(?:^|HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[: ]+)([45]\d\d)\b/i)?.[1];
+    if (/^[45]\d\d$/.test(String(status)))
+      return "Inference server returned HTTP " + status + ". Check the request and server logs, then retry.";
     if (/premature|abort|timeout|socket|network|fetch failed|ECONN/i.test(message))
       return "Stream interrupted. Check the inference server and retry.";
     if (/^(No source|No changes|Reply exceeds|Document changed|VS Code refused|Edit applied|The target|Another Continue|Open a source|No model|Config not)/.test(message))
@@ -81,6 +146,19 @@ export class VerticalDiffManager {
 
   async clearForfileUri(fileUri: string, accept: boolean, failure?: unknown) {
     const handler = this.fileUriToHandler.get(fileUri);
+    if (!handler && !accept) {
+      const ticket = this.pending.get(fileUri);
+      if (ticket) {
+        ticket.cancelled = true;
+        this.pending.delete(fileUri);
+        this.context();
+        await this.webviewProtocol.request("updateApplyState", {
+          status: "closed", numDiffs: 0, streamId: ticket.streamId, filepath: fileUri,
+          toolCallId: ticket.toolCallId, applyError: ticket.toolCallId ? "Edit rejected." : undefined,
+        });
+      }
+      return false;
+    }
     if (!handler || handler.isCancelled || (accept && !handler.canAccept)) return false;
     const { streamId, toolCallId } = handler.options;
     try {
@@ -97,7 +175,7 @@ export class VerticalDiffManager {
     }
     if (streamId) await this.webviewProtocol.request("updateApplyState", {
       streamId, filepath: fileUri, toolCallId, status: "closed", numDiffs: 0,
-      fileContent: handler.document.getText(),
+      fileContent: accept || handler.document ? handler.content : "",
       applyError: !accept && toolCallId ? "Edit rejected." : undefined,
     });
     return true;
@@ -110,19 +188,20 @@ export class VerticalDiffManager {
   }
 
   private async review(
-    editor: vscode.TextEditor, range: vscode.Range, stream: AsyncGenerator<DiffLine>,
+    editor: vscode.TextEditor | undefined, range: vscode.Range, stream: AsyncGenerator<DiffLine>,
     options: Omit<VerticalDiffHandlerOptions, "onClose">, direct?: string,
     controller?: AbortController, target?: string,
   ) {
-    const file = target ?? editor.document.uri.toString();
-    if (editor.document.uri.scheme === VerticalDiffHandler.scheme)
+    const file = target ?? editor!.document.uri.toString();
+    if (editor?.document.uri.scheme === VerticalDiffHandler.scheme)
       throw new Error("Open a source file before applying changes.");
     if (this.fileUriToHandler.has(file))
       throw new Error("Another Continue preview is still open for this file.");
     const onClose = () => {
       if (this.fileUriToHandler.get(file) === handler) void this.clearForfileUri(file, false);
     };
-    const handler = new VerticalDiffHandler(editor.document, range, { ...options, onClose });
+    const handler = new VerticalDiffHandler(editor?.document, range, { ...options, onClose });
+    this.pending.delete(file);
     this.fileUriToHandler.set(file, handler);
     this.context();
     this.editDecorationManager.clear();
@@ -149,6 +228,11 @@ export class VerticalDiffManager {
     } finally {
       controller?.signal.removeEventListener("abort", onClose);
     }
+  }
+
+  async reviewNewFile(uri: vscode.Uri, text: string, streamId: string, toolCallId?: string) {
+    return this.review(undefined, new vscode.Range(0, 0, 0, 0), (async function* () {})(),
+      { streamId, toolCallId, createUri: uri }, text, undefined, uri.toString());
   }
 
   async reviewFile(editor: vscode.TextEditor, streamId: string, toolCallId: string | undefined,
